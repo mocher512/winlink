@@ -21,6 +21,17 @@ Lekka aplikacja w zasobniku systemowym (System Tray), zastępująca **HASS.Agent
 
 ## Szybka instalacja (Windows 10 / 11)
 
+### Opcja 1 — Jedna komenda w PowerShell (bez instalowania Gita)
+```powershell
+irm https://raw.githubusercontent.com/mocher512/winlink/main/install-winlink.ps1 | iex
+```
+
+### Opcja 2 — Przez Git
+```powershell
+git clone https://github.com/mocher512/winlink.git "$env:TEMP\winlink"; & "$env:TEMP\winlink\install-winlink.ps1"
+```
+
+### Opcja 3 — Lokalnie z folderu
 1. Pobierz repozytorium lub skopiuj pliki `install-winlink.bat`, `install-winlink.ps1`, `winlink.py`.
 2. **Kliknij dwukrotnie `install-winlink.bat`**.
 3. Instalator automatycznie:

@@ -6,10 +6,14 @@ Write-Host "  WinLink Installer (HA MQTT + Tray Sliders)  " -ForegroundColor Cya
 Write-Host "==============================================" -ForegroundColor Cyan
 
 $installDir = Join-Path $env:USERPROFILE "winlink"
-$srcScript = Join-Path $PSScriptRoot "winlink.py"
-if (-not (Test-Path $srcScript)) {
-    Write-Error "Brak pliku winlink.py obok instalatora!"
-    exit 1
+New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+$dstScript = Join-Path $installDir "winlink.py"
+$srcScript = if ($PSScriptRoot) { Join-Path $PSScriptRoot "winlink.py" } else { "" }
+if ($srcScript -and (Test-Path $srcScript)) {
+    Copy-Item -Path $srcScript -Destination $dstScript -Force
+} else {
+    Write-Host "[0/6] Pobieranie winlink.py z GitHub..." -ForegroundColor Yellow
+    Invoke-WebRequest -Uri "https://raw.githubusercontent.com/mocher512/winlink/main/winlink.py" -OutFile $dstScript -UseBasicParsing
 }
 
 # 1. Verify or install Python 3.11+ via winget
@@ -31,10 +35,7 @@ Get-CimInstance Win32_Process -Filter "Name = 'pythonw.exe'" |
     Where-Object { $_.CommandLine -like '*winlink*' } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 
-# 3. Copy files and create isolated venv
-New-Item -ItemType Directory -Force -Path $installDir | Out-Null
-Copy-Item -Path $srcScript -Destination (Join-Path $installDir "winlink.py") -Force
-
+# 3. Create isolated venv
 $venvDir = Join-Path $installDir ".venv"
 if (-not (Test-Path (Join-Path $venvDir "Scripts\python.exe"))) {
     Write-Host "[2/5] Tworzenie środowiska Python (.venv)..." -ForegroundColor Yellow
