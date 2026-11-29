@@ -1,0 +1,15 @@
+# WinLink — Podwidok pełnoekranowego Touchpada i Klawiatury w Home Assistant
+#
+# Jak użyć:
+#   1. Wklej jako nowy widok w konfiguracji YAML dashboardu (sekcja `views:`).
+#   2. Zmień `<IP_KOMPUTERA>` na lokalny adres IP komputera z Windows (port domyślny: 8765).
+#   3. Upewnij się, że w ustawieniach WinLink (⚙ Ustawienia) włączony jest serwer Touchpad.
+
+title: Touchpad — Mój PC
+path: touchpad-mypc
+subview: true
+type: panel
+cards:
+  - type: iframe
+    url: http://<IP_KOMPUTERA>:8765/
+    aspect_ratio: 100%

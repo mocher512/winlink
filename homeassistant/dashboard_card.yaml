@@ -1,0 +1,370 @@
+# WinLink — Karta komputera dla Home Assistant (Mushroom + card-mod)
+#
+# Wymagane dodatki z HACS:
+#   - Mushroom Cards (lovelace-mushroom)
+#   - card-mod (lovelace-card-mod)
+#
+# Jak użyć:
+#   1. Zamień wszystkie wystąpienia "mypc" na nazwę swojego komputera (małe litery, np. "vivobook").
+#   2. Wklej w edytorze YAML dashboardu (widok typu "Sekcje" lub "Masonry").
+#   3. Kliknięcie ikony laptopa otwiera pełnoekranowy podwidok Touchpada (patrz: touchpad_subview.yaml).
+#   4. Przytrzymanie suwaka jasności przełącza opcjonalny pomocnik Auto-jasności (input_boolean.mypc_auto_jasnosc).
+
+type: vertical-stack
+grid_options:
+  columns: full
+cards:
+  - type: custom:mushroom-template-card
+    entity: binary_sensor.mypc_winlink_status
+    primary: Mój PC (WinLink)
+    icon: mdi:laptop
+    multiline_secondary: true
+    color: >-
+      {% if is_state('binary_sensor.mypc_winlink_status', 'on') %}green{% else %}grey{% endif %}
+    badge_icon: >-
+      {% if is_state('binary_sensor.mypc_winlink_audio_playing', 'on') %}mdi:music-note
+      {% elif is_state('binary_sensor.mypc_winlink_charging', 'on') %}mdi:battery-charging
+      {% elif is_state('binary_sensor.mypc_winlink_status', 'on') %}mdi:check
+      {% else %}mdi:power-off{% endif %}
+    badge_color: >-
+      {% if is_state('binary_sensor.mypc_winlink_audio_playing', 'on') %}blue
+      {% elif is_state('binary_sensor.mypc_winlink_charging', 'on') %}green
+      {% else %}grey{% endif %}
+    secondary: >-
+      {% if is_state('binary_sensor.mypc_winlink_status', 'on') %}
+      {{ states('sensor.mypc_winlink_active_window') | truncate(55, True) }}
+      Vol: {{ states('number.mypc_winlink_volume') | float(0) | round(0) }}% · Jasność: {{ states('number.mypc_winlink_brightness') | float(0) | round(0) }}%
+      {% else %}Offline / Uśpiony{% endif %}
+    tap_action:
+      action: more-info
+    icon_tap_action:
+      action: navigate
+      navigation_path: /lovelace/touchpad-mypc
+    card_mod:
+      style: |
+        ha-card {
+          border-bottom-left-radius: 0 !important;
+          border-bottom-right-radius: 0 !important;
+          border-bottom: none !important;
+        }
+
+  # Pasek telemetrii — chipy z LibreHardwareMonitor ukrywają się automatycznie,
+  # gdy wyłączysz daną grupę w ustawieniach WinLink
+  - type: custom:mushroom-chips-card
+    alignment: justify
+    visibility:
+      - condition: state
+        entity: binary_sensor.mypc_winlink_status
+        state: "on"
+    chips:
+      - type: entity
+        entity: sensor.mypc_winlink_cpu
+        icon: mdi:cpu-64-bit
+        icon_color: blue
+        tap_action:
+          action: more-info
+      - type: conditional
+        conditions:
+          - condition: state
+            entity: sensor.mypc_winlink_cpu_freq
+            state_not: unavailable
+          - condition: state
+            entity: sensor.mypc_winlink_cpu_freq
+            state_not: unknown
+        chip:
+          type: entity
+          entity: sensor.mypc_winlink_cpu_freq
+          icon: mdi:speedometer
+          icon_color: light-blue
+          tap_action:
+            action: more-info
+      - type: entity
+        entity: sensor.mypc_winlink_ram
+        icon: mdi:memory
+        icon_color: purple
+        tap_action:
+          action: more-info
+      - type: entity
+        entity: sensor.mypc_winlink_gpu
+        icon: mdi:expansion-card
+        icon_color: green
+        tap_action:
+          action: more-info
+      - type: entity
+        entity: sensor.mypc_winlink_battery
+        icon: mdi:battery
+        icon_color: amber
+        tap_action:
+          action: more-info
+      - type: conditional
+        conditions:
+          - condition: state
+            entity: sensor.mypc_winlink_cpu_temp
+            state_not: unavailable
+          - condition: state
+            entity: sensor.mypc_winlink_cpu_temp
+            state_not: unknown
+        chip:
+          type: entity
+          entity: sensor.mypc_winlink_cpu_temp
+          icon: mdi:thermometer
+          icon_color: red
+          tap_action:
+            action: more-info
+      - type: conditional
+        conditions:
+          - condition: state
+            entity: sensor.mypc_winlink_gpu_temp
+            state_not: unavailable
+          - condition: state
+            entity: sensor.mypc_winlink_gpu_temp
+            state_not: unknown
+        chip:
+          type: entity
+          entity: sensor.mypc_winlink_gpu_temp
+          icon: mdi:thermometer
+          icon_color: orange
+          tap_action:
+            action: more-info
+      - type: conditional
+        conditions:
+          - condition: state
+            entity: sensor.mypc_winlink_disk_temp
+            state_not: unavailable
+          - condition: state
+            entity: sensor.mypc_winlink_disk_temp
+            state_not: unknown
+        chip:
+          type: entity
+          entity: sensor.mypc_winlink_disk_temp
+          icon: mdi:harddisk
+          icon_color: amber
+          tap_action:
+            action: more-info
+      - type: conditional
+        conditions:
+          - condition: state
+            entity: sensor.mypc_winlink_fan_rpm
+            state_not: unavailable
+          - condition: state
+            entity: sensor.mypc_winlink_fan_rpm
+            state_not: unknown
+        chip:
+          type: entity
+          entity: sensor.mypc_winlink_fan_rpm
+          icon: mdi:fan
+          icon_color: teal
+          tap_action:
+            action: more-info
+      - type: conditional
+        conditions:
+          - condition: state
+            entity: sensor.mypc_winlink_cpu_power
+            state_not: unavailable
+          - condition: state
+            entity: sensor.mypc_winlink_cpu_power
+            state_not: unknown
+        chip:
+          type: entity
+          entity: sensor.mypc_winlink_cpu_power
+          icon: mdi:lightning-bolt
+          icon_color: yellow
+          tap_action:
+            action: more-info
+      - type: conditional
+        conditions:
+          - condition: state
+            entity: sensor.mypc_winlink_power
+            state_not: unavailable
+          - condition: state
+            entity: sensor.mypc_winlink_power
+            state_not: unknown
+        chip:
+          type: entity
+          entity: sensor.mypc_winlink_power
+          icon: mdi:battery-charging
+          icon_color: lime
+          tap_action:
+            action: more-info
+      - type: conditional
+        conditions:
+          - condition: state
+            entity: sensor.mypc_winlink_net_down
+            state_not: unavailable
+          - condition: state
+            entity: sensor.mypc_winlink_net_down
+            state_not: unknown
+        chip:
+          type: entity
+          entity: sensor.mypc_winlink_net_down
+          icon: mdi:download-network
+          icon_color: cyan
+          tap_action:
+            action: more-info
+      - type: conditional
+        conditions:
+          - condition: state
+            entity: sensor.mypc_winlink_net_up
+            state_not: unavailable
+          - condition: state
+            entity: sensor.mypc_winlink_net_up
+            state_not: unknown
+        chip:
+          type: entity
+          entity: sensor.mypc_winlink_net_up
+          icon: mdi:upload-network
+          icon_color: indigo
+          tap_action:
+            action: more-info
+    card_mod:
+      style: |
+        ha-card {
+          margin-top: -8px;
+          background: var(--ha-card-background, var(--card-background-color)) !important;
+          border: 1px solid var(--ha-card-border-color, var(--divider-color)) !important;
+          border-top: none !important;
+          border-bottom: none !important;
+          border-radius: 0 !important;
+          padding: 2px 10px 6px 10px !important;
+          box-shadow: none !important;
+        }
+
+  # Suwaki Głośności i Jasności
+  - type: horizontal-stack
+    visibility:
+      - condition: state
+        entity: binary_sensor.mypc_winlink_status
+        state: "on"
+    cards:
+      - type: custom:mushroom-number-card
+        entity: number.mypc_winlink_volume
+        icon: mdi:volume-high
+        icon_color: blue
+        layout: horizontal
+        primary_info: none
+        secondary_info: none
+        icon_type: icon
+        display_mode: slider
+        card_mod:
+          style: |
+            ha-card {
+              margin-top: -8px;
+              border-radius: 0 !important;
+              border-top: none !important;
+              border-bottom: none !important;
+              box-shadow: none !important;
+              padding: 2px 6px !important;
+            }
+      - type: custom:mushroom-number-card
+        entity: number.mypc_winlink_brightness
+        icon: mdi:brightness-6
+        icon_color: amber
+        layout: horizontal
+        primary_info: none
+        secondary_info: none
+        icon_type: icon
+        display_mode: slider
+        card_mod:
+          style: |
+            ha-card {
+              margin-top: -8px;
+              border-radius: 0 !important;
+              border-top: none !important;
+              border-bottom: none !important;
+              box-shadow: none !important;
+              padding: 2px 6px !important;
+            }
+
+  # Przyciski sterowania multimediami i zasilaniem
+  - type: custom:mushroom-chips-card
+    alignment: start
+    chips:
+      - type: template
+        icon: mdi:skip-previous
+        icon_color: blue
+        tap_action:
+          action: perform-action
+          perform_action: button.press
+          target:
+            entity_id: button.mypc_winlink_prev
+      - type: template
+        icon: mdi:play-pause
+        icon_color: blue
+        tap_action:
+          action: perform-action
+          perform_action: button.press
+          target:
+            entity_id: button.mypc_winlink_play_pause
+      - type: template
+        icon: mdi:skip-next
+        icon_color: blue
+        tap_action:
+          action: perform-action
+          perform_action: button.press
+          target:
+            entity_id: button.mypc_winlink_next
+      - type: template
+        icon: mdi:volume-mute
+        icon_color: teal
+        tap_action:
+          action: perform-action
+          perform_action: switch.toggle
+          target:
+            entity_id: switch.mypc_winlink_mute
+      - type: template
+        icon: mdi:monitor-off
+        icon_color: purple
+        tap_action:
+          action: perform-action
+          perform_action: button.press
+          target:
+            entity_id: button.mypc_winlink_screen_off
+      - type: template
+        icon: mdi:lock
+        icon_color: purple
+        tap_action:
+          action: perform-action
+          perform_action: button.press
+          target:
+            entity_id: button.mypc_winlink_lock
+      - type: template
+        icon: mdi:power-sleep
+        icon_color: orange
+        tap_action:
+          action: perform-action
+          perform_action: button.press
+          target:
+            entity_id: button.mypc_winlink_sleep
+          confirmation:
+            text: Uśpić komputer?
+      - type: template
+        icon: mdi:restart
+        icon_color: amber
+        tap_action:
+          action: perform-action
+          perform_action: button.press
+          target:
+            entity_id: button.mypc_winlink_restart
+          confirmation:
+            text: Zrestartować komputer?
+      - type: template
+        icon: mdi:power
+        icon_color: red
+        tap_action:
+          action: perform-action
+          perform_action: button.press
+          target:
+            entity_id: button.mypc_winlink_shutdown
+          confirmation:
+            text: Wyłączyć komputer?
+    card_mod:
+      style: |
+        ha-card {
+          margin-top: -8px;
+          background: var(--ha-card-background, var(--card-background-color)) !important;
+          border: 1px solid var(--ha-card-border-color, var(--divider-color)) !important;
+          border-top: none !important;
+          border-radius: 0 0 var(--ha-card-border-radius, 12px) var(--ha-card-border-radius, 12px) !important;
+          padding: 2px 10px 10px 10px !important;
+          box-shadow: var(--ha-card-box-shadow, none) !important;
+        }

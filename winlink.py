@@ -1,0 +1,2007 @@
+"""WinLink Tray v2.2.0 — Windows System Tray Controller & Home Assistant MQTT Agent.
+
+Replaces BOTH HASS.Agent and ClickMonitorDDC on any Windows 10/11 PC:
+- Dynamic live brightness number (0-100) in the Windows System Tray icon
+- Click tray icon -> dark floating popup with:
+  * Live CPU, RAM, and GPU usage bar (updates every 2s)
+  * Smooth sliders for brightness (All / External DDC-CI / Laptop WMI) & Windows Volume
+  * Quick brightness presets (20 / 50 / 80 / 100%)
+  * Media controls (Prev / Play-Pause / Next)
+  * Power & display actions (Mute, Screen Off, Lock, Sleep)
+- Full Home Assistant MQTT Auto-Discovery (unique device per PC hostname).
+"""
+import ctypes
+from ctypes import wintypes as wt
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import logging
+import os
+import queue
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+import urllib.request
+from pathlib import Path
+from tkinter import ttk
+
+import paho.mqtt.client as mqtt
+import psutil
+import pystray
+import screen_brightness_control as sbc
+import win32gui
+from comtypes import CoInitialize
+from PIL import Image, ImageDraw, ImageFont
+from pycaw.pycaw import AudioUtilities
+
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = BASE_DIR / "config.json"
+LOG_PATH = BASE_DIR / "winlink.log"
+TRIGGER_PATH = BASE_DIR / ".open_popup"
+
+# Enable Per-Monitor DPI Awareness V2 so cursor & tray coordinates match 1:1 on 4K/scaled monitors
+try:
+    ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+except Exception:
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[
+        logging.FileHandler(LOG_PATH, encoding="utf-8"),
+        logging.StreamHandler(sys.stdout),
+    ],
+)
+logging.getLogger("screen_brightness_control").setLevel(logging.ERROR)
+log = logging.getLogger("winlink")
+
+def load_config() -> dict:
+    defaults = {
+        "host": "192.168.1.70",
+        "port": 1883,
+        "user": "",
+        "password": "",
+        "device_name": socket.gethostname(),
+        "poll_interval": 4,
+        "audio_keepalive": True,
+        "auto_brightness": False,
+        "remote_input": True,
+        "remote_port": 8765,
+        "lhm_enabled": True,
+        "send_temps": True,
+        "send_power": True,
+        "send_network": True,
+        "send_disk": True,
+        "send_window": True,
+    }
+    try:
+        if CONFIG_PATH.exists():
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            defaults.update(data)
+    except Exception as ex:
+        log.error("Config load error: %s", ex)
+    return defaults
+
+
+_cfg = load_config()
+HOSTNAME = (_cfg.get("device_name") or socket.gethostname()).strip() or socket.gethostname()
+SLUG = re.sub(r"[^a-z0-9]+", "_", HOSTNAME.lower()).strip("_") or "winpc"
+DEV_ID = f"winlink_{SLUG}"
+DEV_NAME = f"{HOSTNAME} WinLink"
+PREFIX = f"winlink/{SLUG}"
+DISC_PREFIX = "homeassistant"
+AVAIL_TOPIC = f"{PREFIX}/status"
+
+DEVICE_INFO = {
+    "identifiers": [DEV_ID],
+    "name": DEV_NAME,
+    "manufacturer": "WinLink",
+    "model": f"Windows MQTT + Tray Agent ({HOSTNAME})",
+    "sw_version": "2.3.0",
+}
+
+STARTUP_LNK = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "WinLink.lnk"
+
+
+def get_autostart_enabled() -> bool:
+    return STARTUP_LNK.exists()
+
+
+def set_autostart_enabled(enabled: bool) -> None:
+    try:
+        if enabled:
+            pyw = BASE_DIR / ".venv" / "Scripts" / "pythonw.exe"
+            target = str(pyw if pyw.exists() else Path(sys.executable))
+            ps = (
+                f"$ws = New-Object -ComObject WScript.Shell; "
+                f"$s = $ws.CreateShortcut('{STARTUP_LNK}'); "
+                f"$s.TargetPath = '{target}'; "
+                f"$s.Arguments = '\"{BASE_DIR / 'winlink.py'}\"'; "
+                f"$s.WorkingDirectory = '{BASE_DIR}'; "
+                f"$s.Description = 'WinLink Tray & Home Assistant Agent'; "
+                f"$s.Save()"
+            )
+            subprocess.run(["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps], check=False)
+        else:
+            if STARTUP_LNK.exists():
+                STARTUP_LNK.unlink()
+    except Exception as ex:
+        log.error("Autostart toggle error: %s", ex)
+
+
+def restart_self() -> None:
+    global _mutex_handle
+    try:
+        stop_audio_keepalive()
+        stop_remote_input_server()
+        if _mqtt_client and _state["mqtt_connected"]:
+            _mqtt_client.publish(AVAIL_TOPIC, "offline", qos=1, retain=True)
+            time.sleep(0.15)
+        if _mutex_handle:
+            ctypes.windll.kernel32.CloseHandle(_mutex_handle)
+            _mutex_handle = None
+        pyw = BASE_DIR / ".venv" / "Scripts" / "pythonw.exe"
+        exe = str(pyw if pyw.exists() else Path(sys.executable))
+        subprocess.Popen(
+            [exe, str(BASE_DIR / "winlink.py")],
+            cwd=str(BASE_DIR),
+            creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+            close_fds=True,
+        )
+    except Exception as ex:
+        log.error("Restart spawn error: %s", ex)
+    _stop_event.set()
+    _ui_queue.put("quit")
+    if _tray_icon is not None:
+        try:
+            _tray_icon.stop()
+        except Exception:
+            pass
+    os._exit(0)
+
+VK_MEDIA_NEXT_TRACK = 0xB0
+VK_MEDIA_PREV_TRACK = 0xB1
+VK_MEDIA_PLAY_PAUSE = 0xB3
+INPUT_KEYBOARD = 1
+KEYEVENTF_KEYUP = 0x0002
+
+_brightness_lock = threading.Lock()
+_state = {
+    "bri_all": 100,
+    "bri_laptop": 100,
+    "bri_ext": 100,
+    "has_laptop": False,
+    "has_ext": False,
+    "ext_name": "Monitor zew.",
+    "monitors": 1,
+    "volume": 25,
+    "muted": False,
+    "playing": False,
+    "cpu": 0.0,
+    "ram": 0.0,
+    "gpu": 0.0,
+    "cpu_temp": None,
+    "gpu_temp": None,
+    "disk_temp": None,
+    "fan_rpm": None,
+    "cpu_power": None,
+    "mqtt_connected": False,
+    "auto_brightness": True,
+    "auto_paused": False,
+    "lg32_sync": True,
+}
+_tray_icon = None
+_mqtt_client = None
+_popup_root = None
+_settings_root = None
+_tk_root = None
+_ui_queue: queue.Queue = queue.Queue()
+_stop_event = threading.Event()
+_mutex_handle = None
+
+
+def _ensure_single_instance() -> bool:
+    global _mutex_handle
+    kernel32 = ctypes.windll.kernel32
+    _mutex_handle = kernel32.CreateMutexW(None, False, "Local\\WinLinkTraySingleInstanceMutex")
+    if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Proper 64-bit safe SendInput (sizeof(INPUT) == 40 on x64) for Media Keys
+# ---------------------------------------------------------------------------
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wt.LONG), ("dy", wt.LONG), ("mouseData", wt.DWORD),
+        ("dwFlags", wt.DWORD), ("time", wt.DWORD), ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wt.WORD), ("wScan", wt.WORD), ("dwFlags", wt.DWORD),
+        ("time", wt.DWORD), ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [("uMsg", wt.DWORD), ("wParamL", wt.WORD), ("wParamH", wt.WORD)]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [("mi", _MOUSEINPUT), ("ki", _KEYBDINPUT), ("hi", _HARDWAREINPUT)]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [("type", wt.DWORD), ("ii", _INPUT_UNION)]
+
+
+def send_media_key(vk_code: int) -> None:
+    try:
+        user32 = ctypes.windll.user32
+        scan = user32.MapVirtualKeyW(vk_code, 0)
+        down = _INPUT(type=INPUT_KEYBOARD, ii=_INPUT_UNION(ki=_KEYBDINPUT(wVk=vk_code, wScan=scan, dwFlags=0, time=0, dwExtraInfo=0)))
+        up = _INPUT(type=INPUT_KEYBOARD, ii=_INPUT_UNION(ki=_KEYBDINPUT(wVk=vk_code, wScan=scan, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)))
+        arr = (_INPUT * 2)(down, up)
+        sent = user32.SendInput(2, ctypes.byref(arr), ctypes.sizeof(_INPUT))
+        if sent != 2:
+            # Fallback to keybd_event without EXTENDEDKEY
+            user32.keybd_event(vk_code, scan, 0, 0)
+            time.sleep(0.03)
+            user32.keybd_event(vk_code, scan, KEYEVENTF_KEYUP, 0)
+        log.info("Media key 0x%02X sent (SendInput=%s)", vk_code, sent)
+    except Exception as ex:
+        log.error("Media key error: %s", ex)
+
+
+# ---------------------------------------------------------------------------
+# Browser Touchpad & Keyboard HTTP Server (native 64-bit SendInput, port 8765)
+# ---------------------------------------------------------------------------
+INPUT_MOUSE = 0
+MOUSEEVENTF_MOVE = 0x0001
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_RIGHTDOWN = 0x0008
+MOUSEEVENTF_RIGHTUP = 0x0010
+MOUSEEVENTF_MIDDLEDOWN = 0x0020
+MOUSEEVENTF_MIDDLEUP = 0x0040
+MOUSEEVENTF_WHEEL = 0x0800
+KEYEVENTF_UNICODE = 0x0004
+
+_SPECIAL_VKS = {
+    "enter": 0x0D, "backspace": 0x08, "tab": 0x09, "esc": 0x1B, "space": 0x20,
+    "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28, "del": 0x2E,
+    "win": 0x5B, "home": 0x24, "end": 0x23, "pgup": 0x21, "pgdn": 0x22,
+}
+
+
+def _send_mouse_move(dx: int, dy: int) -> None:
+    inp = _INPUT(type=INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(dx=int(dx), dy=int(dy), mouseData=0, dwFlags=MOUSEEVENTF_MOVE, time=0, dwExtraInfo=0)))
+    ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
+
+
+def _send_mouse_click(btn: str = "left", double: bool = False) -> None:
+    flags_map = {
+        "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+    }
+    dn, up = flags_map.get(btn, flags_map["left"])
+    for _ in range(2 if double else 1):
+        arr = (_INPUT * 2)(
+            _INPUT(type=INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(dwFlags=dn))),
+            _INPUT(type=INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(dwFlags=up))),
+        )
+        ctypes.windll.user32.SendInput(2, ctypes.byref(arr), ctypes.sizeof(_INPUT))
+        if double:
+            time.sleep(0.04)
+
+
+def _send_mouse_button(btn: str, down: bool) -> None:
+    flags_map = {
+        "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+    }
+    dn, up = flags_map.get(btn, flags_map["left"])
+    inp = _INPUT(type=INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(dwFlags=dn if down else up)))
+    ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
+
+
+def _send_mouse_scroll(delta: int) -> None:
+    d = max(-1200, min(1200, int(delta)))
+    inp = _INPUT(type=INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(mouseData=ctypes.c_uint32(d).value, dwFlags=MOUSEEVENTF_WHEEL)))
+    ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
+
+
+def _send_unicode_text(text: str) -> None:
+    user32 = ctypes.windll.user32
+    for ch in text:
+        if ch == "\n":
+            _send_special_key("enter")
+            continue
+        code = ord(ch)
+        arr = (_INPUT * 2)(
+            _INPUT(type=INPUT_KEYBOARD, ii=_INPUT_UNION(ki=_KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE))),
+            _INPUT(type=INPUT_KEYBOARD, ii=_INPUT_UNION(ki=_KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))),
+        )
+        user32.SendInput(2, ctypes.byref(arr), ctypes.sizeof(_INPUT))
+
+
+def _send_special_key(name: str) -> None:
+    user32 = ctypes.windll.user32
+    if name == "alttab":
+        arr = (_INPUT * 4)(
+            _INPUT(type=INPUT_KEYBOARD, ii=_INPUT_UNION(ki=_KEYBDINPUT(wVk=0x12))),
+            _INPUT(type=INPUT_KEYBOARD, ii=_INPUT_UNION(ki=_KEYBDINPUT(wVk=0x09))),
+            _INPUT(type=INPUT_KEYBOARD, ii=_INPUT_UNION(ki=_KEYBDINPUT(wVk=0x09, dwFlags=KEYEVENTF_KEYUP))),
+            _INPUT(type=INPUT_KEYBOARD, ii=_INPUT_UNION(ki=_KEYBDINPUT(wVk=0x12, dwFlags=KEYEVENTF_KEYUP))),
+        )
+        user32.SendInput(4, ctypes.byref(arr), ctypes.sizeof(_INPUT))
+        return
+    vk = _SPECIAL_VKS.get(name.lower())
+    if vk:
+        scan = user32.MapVirtualKeyW(vk, 0)
+        arr = (_INPUT * 2)(
+            _INPUT(type=INPUT_KEYBOARD, ii=_INPUT_UNION(ki=_KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=0))),
+            _INPUT(type=INPUT_KEYBOARD, ii=_INPUT_UNION(ki=_KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=KEYEVENTF_KEYUP))),
+        )
+        user32.SendInput(2, ctypes.byref(arr), ctypes.sizeof(_INPUT))
+
+
+_TOUCHPAD_HTML = """<!doctype html>
+<html lang="pl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>WinLink Touchpad</title>
+<style>
+*{box-sizing:border-box;-webkit-user-select:none;user-select:none;touch-action:none}
+html,body{margin:0;padding:6px;background:#141820;color:#e6edf3;font-family:system-ui,-apple-system,sans-serif;height:100%;overflow:hidden;display:flex;flex-direction:column;gap:6px}
+#pad{flex:1;min-height:150px;background:radial-gradient(circle at 50% 45%,#222a38,#181e29);border:1px solid #303b4f;border-radius:12px;display:flex;align-items:center;justify-content:center;color:#6c7b95;font-size:13px;text-align:center;position:relative}
+.row{display:flex;gap:5px}
+button{flex:1;background:#232c3d;color:#e6edf3;border:1px solid #334057;border-radius:8px;padding:8px 4px;font-size:12px;font-weight:600;cursor:pointer}
+button:active{background:#344461}
+.kb{display:flex;gap:5px}
+input{flex:1;background:#1d2432;color:#fff;border:1px solid #334057;border-radius:8px;padding:8px 10px;font-size:14px;-webkit-user-select:text;user-select:text;touch-action:auto;outline:none}
+.send{flex:0 0 auto;padding:8px 14px;background:#1f6f43;border-color:#2c8f58}
+</style></head><body>
+<div id="pad">Touchpad<br><span style="font-size:11px;opacity:.7">1 palec: ruch / klik · 2×stuk+trzymaj: przeciągnij · 2 palce: scroll / PPM</span></div>
+<div class="row">
+  <button onclick="api('/click',{btn:'left'})">LPM</button>
+  <button id="dragBtn" onclick="toggleDrag()">Przeciągnij</button>
+  <button onclick="api('/click',{btn:'right'})">PPM</button>
+  <button onclick="api('/scroll',{delta:240})">▲</button>
+  <button onclick="api('/scroll',{delta:-240})">▼</button>
+</div>
+<div class="kb">
+  <input id="txt" type="text" placeholder="Wpisz tekst na komputerze..." autocomplete="off">
+  <button class="send" onclick="sendTxt()">Wyślij</button>
+</div>
+<div class="row">
+  <button onclick="api('/key',{key:'esc'})">Esc</button>
+  <button onclick="api('/key',{key:'win'})">Win</button>
+  <button onclick="api('/key',{key:'alttab'})">Alt+Tab</button>
+  <button onclick="api('/key',{key:'backspace'})">⌫</button>
+  <button onclick="api('/key',{key:'enter'})">↵</button>
+</div>
+<script>
+function api(p,b){fetch(p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}).catch(()=>{})}
+const txt=document.getElementById('txt');
+const dragBtn=document.getElementById('dragBtn');
+let dragLock=false,tapDrag=false,lastTapT=0;
+function setDragUI(on){dragBtn.style.background=on?'#d97706':'';dragBtn.style.borderColor=on?'#f59e0b':'';dragBtn.textContent=on?'Upuść':'Przeciągnij';}
+function toggleDrag(){dragLock=!dragLock;api(dragLock?'/mouse_down':'/mouse_up',{btn:'left'});setDragUI(dragLock);}
+function sendTxt(){if(!txt.value)return;api('/type',{text:txt.value});txt.value='';}
+txt.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();if(txt.value){sendTxt();}else{api('/key',{key:'enter'});}}});
+const pad=document.getElementById('pad');
+let pts=new Map(),last=null,moved=0,startT=0,maxF=0,accX=0,accY=0,accS=0,flushing=false;
+function flush(){
+  flushing=false;
+  const dx=Math.trunc(accX),dy=Math.trunc(accY),ds=Math.trunc(accS);
+  accX-=dx;accY-=dy;accS-=ds;
+  if(dx||dy)api('/move',{dx,dy});
+  if(ds)api('/scroll',{delta:ds});
+}
+function sched(){if(!flushing){flushing=true;requestAnimationFrame(flush);}}
+pad.addEventListener('pointerdown',e=>{
+  pad.setPointerCapture(e.pointerId);
+  pts.set(e.pointerId,{x:e.clientX,y:e.clientY});
+  if(pts.size===1){
+    moved=0;startT=Date.now();maxF=1;last={x:e.clientX,y:e.clientY};
+    if(!dragLock && (startT-lastTapT)<260){tapDrag=true;api('/mouse_down',{btn:'left'});setDragUI(true);}
+  }else{maxF=Math.max(maxF,pts.size);last=avg();}
+});
+pad.addEventListener('pointermove',e=>{if(!pts.has(e.pointerId))return;pts.set(e.pointerId,{x:e.clientX,y:e.clientY});const cur=avg();if(last){const dx=cur.x-last.x,dy=cur.y-last.y;moved+=Math.hypot(dx,dy);if(pts.size===1){const spd=Math.min(3.0,1.35+Math.hypot(dx,dy)*0.04);accX+=dx*spd;accY+=dy*spd;sched();}else if(pts.size>=2){accS-=dy*6;sched();}}last=cur;});
+function endPtr(e){
+  pts.delete(e.pointerId);
+  if(pts.size===0){
+    const dt=Date.now()-startT;
+    if(tapDrag){tapDrag=false;api('/mouse_up',{btn:'left'});setDragUI(dragLock);}
+    else if(moved<10&&dt<280){
+      if(dragLock){dragLock=false;api('/mouse_up',{btn:'left'});setDragUI(false);}
+      else{lastTapT=Date.now();api('/click',{btn:maxF>=2?'right':'left'});}
+    }
+    last=null;maxF=0;
+  }else{last=avg();}
+}
+pad.addEventListener('pointerup',endPtr);pad.addEventListener('pointercancel',endPtr);
+function avg(){let x=0,y=0;pts.forEach(p=>{x+=p.x;y+=p.y});return {x:x/pts.size,y:y/pts.size};}
+</script></body></html>"""
+
+_http_server = None
+
+
+def start_remote_input_server(port: int = 8765) -> None:
+    global _http_server
+    if _http_server is not None:
+        return
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _cors(self):
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self._cors()
+            self.end_headers()
+
+        def do_GET(self):
+            body = _TOUCHPAD_HTML.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self._cors()
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            raw = self.rfile.read(min(length, 8192)) if length > 0 else b"{}"
+            try:
+                data = json.loads(raw.decode("utf-8", errors="ignore"))
+            except Exception:
+                data = {}
+            if self.path == "/move":
+                _send_mouse_move(data.get("dx", 0), data.get("dy", 0))
+            elif self.path == "/click":
+                _send_mouse_click(data.get("btn", "left"), bool(data.get("double", False)))
+            elif self.path == "/mouse_down":
+                _send_mouse_button(data.get("btn", "left"), True)
+            elif self.path == "/mouse_up":
+                _send_mouse_button(data.get("btn", "left"), False)
+            elif self.path == "/scroll":
+                _send_mouse_scroll(data.get("delta", 0))
+            elif self.path == "/type":
+                _send_unicode_text(str(data.get("text", "")))
+            elif self.path == "/key":
+                _send_special_key(str(data.get("key", "")))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self._cors()
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+
+    try:
+        srv = ThreadingHTTPServer(("0.0.0.0", int(port)), Handler)
+        _http_server = srv
+        threading.Thread(target=srv.serve_forever, daemon=True, name="WinLinkTouchpad").start()
+        log.info("Remote Touchpad/Keyboard server active on port %s", port)
+    except Exception as ex:
+        log.error("Remote Touchpad server failed on port %s: %s", port, ex)
+
+
+def stop_remote_input_server() -> None:
+    global _http_server
+    if _http_server is not None:
+        try:
+            _http_server.shutdown()
+            _http_server.server_close()
+        except Exception:
+            pass
+        _http_server = None
+
+
+# ---------------------------------------------------------------------------
+# Universal Windows GPU Usage Reader via PDH (AMD / Intel / NVIDIA)
+# ---------------------------------------------------------------------------
+class _PDH_FMT_COUNTERVALUE(ctypes.Structure):
+    _fields_ = [("CStatus", wt.DWORD), ("doubleValue", ctypes.c_double)]
+
+
+class _PDH_FMT_COUNTERVALUE_ITEM_W(ctypes.Structure):
+    _fields_ = [("szName", wt.LPWSTR), ("FmtValue", _PDH_FMT_COUNTERVALUE)]
+
+
+class GpuMonitor:
+    def __init__(self):
+        self._pdh = None
+        self._query = ctypes.c_void_p()
+        self._counter = ctypes.c_void_p()
+        self._ok = False
+        try:
+            self._pdh = ctypes.windll.pdh
+            if self._pdh.PdhOpenQueryW(None, 0, ctypes.byref(self._query)) == 0:
+                if self._pdh.PdhAddEnglishCounterW(
+                    self._query, r"\GPU Engine(*)\Utilization Percentage", 0, ctypes.byref(self._counter)
+                ) == 0:
+                    self._pdh.PdhCollectQueryData(self._query)
+                    self._ok = True
+        except Exception as ex:
+            log.warning("GPU PDH init failed: %s", ex)
+
+    def read(self) -> float:
+        if not self._ok:
+            return 0.0
+        try:
+            self._pdh.PdhCollectQueryData(self._query)
+            buf_size = wt.DWORD(0)
+            item_count = wt.DWORD(0)
+            PDH_FMT_DOUBLE = 0x00000200
+            self._pdh.PdhGetFormattedCounterArrayW(
+                self._counter, PDH_FMT_DOUBLE, ctypes.byref(buf_size), ctypes.byref(item_count), None
+            )
+            if buf_size.value == 0:
+                return 0.0
+            buf = ctypes.create_string_buffer(buf_size.value)
+            res = self._pdh.PdhGetFormattedCounterArrayW(
+                self._counter, PDH_FMT_DOUBLE, ctypes.byref(buf_size), ctypes.byref(item_count), buf
+            )
+            if res != 0:
+                return 0.0
+            items = ctypes.cast(buf, ctypes.POINTER(_PDH_FMT_COUNTERVALUE_ITEM_W))
+            eng_sums: dict[str, float] = {}
+            for i in range(item_count.value):
+                name = items[i].szName or ""
+                val = items[i].FmtValue.doubleValue
+                if val <= 0:
+                    continue
+                m = re.search(r"engtype_([^)]+)", name)
+                etype = m.group(1) if m else "other"
+                eng_sums[etype] = eng_sums.get(etype, 0.0) + val
+            # Windows Task Manager reports the maximum across engine types (3D, Copy, VideoDecode, etc.)
+            best = max(eng_sums.values(), default=0.0)
+            return round(min(100.0, best), 1)
+        except Exception:
+            return 0.0
+
+
+_gpu_mon = GpuMonitor()
+
+
+# ---------------------------------------------------------------------------
+# LibreHardwareMonitor JSON API Reader (CPU/GPU/Disk Temp, Fan RPM, CPU Power)
+# ---------------------------------------------------------------------------
+def read_lhm_sensors(port: int = 8085) -> dict:
+    out = {"cpu_temp": None, "gpu_temp": None, "disk_temp": None, "fan_rpm": None, "cpu_power": None, "cpu_freq": None}
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/data.json", timeout=0.8) as r:
+            tree = json.loads(r.read().decode("utf-8", errors="ignore"))
+    except Exception:
+        return out
+
+    def parse_num(s: str):
+        m = re.search(r"(-?\d+(?:[.,]\d+)?)", str(s or ""))
+        return float(m.group(1).replace(",", ".")) if m else None
+
+    def walk(node, section=""):
+        if not isinstance(node, dict):
+            return
+        text = str(node.get("Text", ""))
+        low = text.lower()
+        val = parse_num(node.get("Value", ""))
+        cur_sec = section
+        if any(k in low for k in ("amd ryzen", "intel core", "processor")):
+            cur_sec = "cpu"
+        elif any(k in low for k in ("radeon", "geforce", "nvidia", "intel arc", "graphics")):
+            cur_sec = "gpu"
+        elif any(k in low for k in ("nvme", "ssd", "hdd", "samsung", "wd ", "kingston", "micron", "crucial", "intel ssd")):
+            cur_sec = "disk"
+
+        if val is not None and not node.get("Children"):
+            raw_v = str(node.get("Value", ""))
+            if "°C" in raw_v or " C" in raw_v:
+                if cur_sec == "cpu" and out["cpu_temp"] is None and any(k in low for k in ("package", "tctl", "tdie", "core (tctl", "average", "core")):
+                    out["cpu_temp"] = round(val, 1)
+                elif cur_sec == "gpu" and out["gpu_temp"] is None and any(k in low for k in ("core", "vr ", "hot spot", "temperature", "gpu")):
+                    out["gpu_temp"] = round(val, 1)
+                elif cur_sec == "disk" and out["disk_temp"] is None and "temp" in low:
+                    out["disk_temp"] = round(val, 1)
+            elif "RPM" in raw_v and out["fan_rpm"] is None and val > 0:
+                out["fan_rpm"] = round(val)
+            elif " W" in raw_v and cur_sec == "cpu" and out["cpu_power"] is None and any(k in low for k in ("package", "ppt", "total")):
+                out["cpu_power"] = round(val, 1)
+            elif "MHz" in raw_v and cur_sec == "cpu" and "core" in low and val > 100:
+                out["cpu_freq"] = round(max(out["cpu_freq"] or 0.0, val))
+
+        for ch in node.get("Children", []) or []:
+            walk(ch, cur_sec)
+
+    walk(tree)
+    _state.update(out)
+    return out
+
+
+def screen_off() -> None:
+    ctypes.windll.user32.SendMessageW(0xFFFF, 0x0112, 0xF170, 2)
+
+
+def lock_screen() -> None:
+    ctypes.windll.user32.LockWorkStation()
+
+
+def suspend_pc(hibernate: bool = False) -> None:
+    stop_audio_keepalive()
+    if _mqtt_client and _state["mqtt_connected"]:
+        _mqtt_client.publish(AVAIL_TOPIC, "offline", qos=1, retain=True)
+        time.sleep(0.25)
+    ctypes.windll.powrprof.SetSuspendState(bool(hibernate), True, False)
+
+
+# ---------------------------------------------------------------------------
+# Ultra-lightweight Audio Keep-Alive (-90 dBFS 1-LSB dither via winmm.dll)
+# Prevents USB DAC / Arylic amp auto-mute delay when unpausing videos!
+# ---------------------------------------------------------------------------
+class _WAVEFORMATEX(ctypes.Structure):
+    _fields_ = [
+        ("wFormatTag", wt.WORD), ("nChannels", wt.WORD), ("nSamplesPerSec", wt.DWORD),
+        ("nAvgBytesPerSec", wt.DWORD), ("nBlockAlign", wt.WORD), ("wBitsPerSample", wt.WORD),
+        ("cbSize", wt.WORD),
+    ]
+
+
+class _WAVEHDR(ctypes.Structure):
+    _fields_ = [
+        ("lpData", ctypes.c_char_p), ("dwBufferLength", wt.DWORD), ("dwBytesRecorded", wt.DWORD),
+        ("dwUser", ctypes.c_size_t), ("dwFlags", wt.DWORD), ("dwLoops", wt.DWORD),
+        ("lpNext", ctypes.c_void_p), ("reserved", ctypes.c_size_t),
+    ]
+
+
+_ka_lock = threading.Lock()
+_ka_state = {"hwo": None, "hdr": None, "buf": None}
+
+
+def start_audio_keepalive() -> None:
+    with _ka_lock:
+        if _ka_state["hwo"] is not None:
+            return
+        try:
+            winmm = ctypes.windll.winmm
+            WAVE_MAPPER = 0xFFFFFFFF
+            WAVE_FORMAT_PCM = 1
+            WHDR_BEGINLOOP = 0x00000004
+            WHDR_ENDLOOP = 0x00000008
+
+            sr = 44100
+            wfx = _WAVEFORMATEX(
+                wFormatTag=WAVE_FORMAT_PCM, nChannels=2, nSamplesPerSec=sr,
+                nAvgBytesPerSec=sr * 4, nBlockAlign=4, wBitsPerSample=16, cbSize=0,
+            )
+            hwo = ctypes.c_void_p()
+            if winmm.waveOutOpen(ctypes.byref(hwo), WAVE_MAPPER, ctypes.byref(wfx), 0, 0, 0) != 0:
+                log.warning("Audio keep-alive: waveOutOpen failed")
+                return
+
+            # 1-second stereo 16-bit PCM buffer with inaudible 1-LSB (-90 dBFS) dither pulse
+            raw = bytearray(sr * 4)
+            # Inject minimal +/-1 LSB every 256 samples so USB DAC / Arylic DSP stays awake
+            for i in range(0, len(raw) - 4, 1024):
+                raw[i] = 1      # +1 LSB left
+                raw[i + 2] = 1  # +1 LSB right
+                raw[i + 4] = 0xFF
+                raw[i + 5] = 0xFF  # -1 LSB left
+                raw[i + 6] = 0xFF
+                raw[i + 7] = 0xFF  # -1 LSB right
+            buf = ctypes.create_string_buffer(bytes(raw), len(raw))
+            hdr = _WAVEHDR(
+                lpData=ctypes.cast(buf, ctypes.c_char_p),
+                dwBufferLength=len(raw),
+                dwFlags=WHDR_BEGINLOOP | WHDR_ENDLOOP,
+                dwLoops=0xFFFFFFFF,
+            )
+            winmm.waveOutPrepareHeader(hwo, ctypes.byref(hdr), ctypes.sizeof(hdr))
+            winmm.waveOutWrite(hwo, ctypes.byref(hdr), ctypes.sizeof(hdr))
+            _ka_state["hwo"] = hwo
+            _ka_state["hdr"] = hdr
+            _ka_state["buf"] = buf
+            log.info("Audio keep-alive active (-90 dBFS dither)")
+        except Exception as ex:
+            log.warning("Audio keep-alive error: %s", ex)
+
+
+def stop_audio_keepalive() -> None:
+    with _ka_lock:
+        hwo = _ka_state["hwo"]
+        hdr = _ka_state["hdr"]
+        if hwo is None:
+            return
+        try:
+            winmm = ctypes.windll.winmm
+            winmm.waveOutReset(hwo)
+            if hdr is not None:
+                winmm.waveOutUnprepareHeader(hwo, ctypes.byref(hdr), ctypes.sizeof(hdr))
+            winmm.waveOutClose(hwo)
+        except Exception:
+            pass
+        _ka_state["hwo"] = None
+        _ka_state["hdr"] = None
+        _ka_state["buf"] = None
+
+
+def get_audio_state():
+    try:
+        CoInitialize()
+        dev = AudioUtilities.GetSpeakers()
+        ep = dev.EndpointVolume
+        vol = round(ep.GetMasterVolumeLevelScalar() * 100)
+        muted = bool(ep.GetMute())
+        playing = False
+        try:
+            my_pid = os.getpid()
+            for sess in AudioUtilities.GetAllSessions():
+                if sess.State == 1:
+                    if sess.Process and sess.Process.pid == my_pid:
+                        continue
+                    playing = True
+                    break
+        except Exception:
+            pass
+        _state["volume"] = vol
+        _state["muted"] = muted
+        _state["playing"] = playing
+        return vol, muted, playing
+    except Exception as ex:
+        log.warning("Audio read error: %s", ex)
+        return None, None, False
+
+
+def set_volume(pct: int) -> None:
+    try:
+        CoInitialize()
+        pct = max(0, min(100, int(round(float(pct)))))
+        dev = AudioUtilities.GetSpeakers()
+        dev.EndpointVolume.SetMasterVolumeLevelScalar(pct / 100.0, None)
+        _state["volume"] = pct
+        if _mqtt_client and _state["mqtt_connected"]:
+            _mqtt_client.publish(f"{PREFIX}/volume", str(pct), retain=True)
+    except Exception as ex:
+        log.error("Set volume error: %s", ex)
+
+
+def set_mute(mute: bool) -> None:
+    try:
+        CoInitialize()
+        dev = AudioUtilities.GetSpeakers()
+        dev.EndpointVolume.SetMute(1 if mute else 0, None)
+        _state["muted"] = bool(mute)
+        if _mqtt_client and _state["mqtt_connected"]:
+            _mqtt_client.publish(f"{PREFIX}/mute", "ON" if mute else "OFF", retain=True)
+    except Exception as ex:
+        log.error("Set mute error: %s", ex)
+
+
+def _find_monitor_indices():
+    try:
+        mons = sbc.list_monitors()
+    except Exception:
+        mons = []
+    laptop_idx = None
+    ext_idx = None
+    ext_name = "Monitor zew."
+    for idx, name in enumerate(mons):
+        low = name.lower()
+        if any(k in low for k in ("boe", "auo", "cmn", "sdc", "ivo", "sharp", "laptop", "internal")):
+            laptop_idx = idx
+        elif ext_idx is None:
+            ext_idx = idx
+            ext_name = name[:24]
+    return laptop_idx, ext_idx, ext_name, mons
+
+
+def read_brightness():
+    with _brightness_lock:
+        laptop_idx, ext_idx, ext_name, mons = _find_monitor_indices()
+        _state["has_laptop"] = laptop_idx is not None
+        _state["has_ext"] = ext_idx is not None
+        _state["ext_name"] = ext_name
+        laptop_v = None
+        ext_v = None
+        if laptop_idx is not None:
+            try:
+                v = sbc.get_brightness(display=laptop_idx)
+                laptop_v = int(v[0] if isinstance(v, list) else v)
+            except Exception:
+                pass
+        if ext_idx is not None:
+            try:
+                v = sbc.get_brightness(display=ext_idx)
+                ext_v = int(v[0] if isinstance(v, list) else v)
+            except Exception:
+                pass
+        vals = [x for x in (laptop_v, ext_v) if x is not None]
+        all_v = round(sum(vals) / len(vals)) if vals else _state["bri_all"]
+        if laptop_v is not None:
+            _state["bri_laptop"] = laptop_v
+        if ext_v is not None:
+            _state["bri_ext"] = ext_v
+        if all_v is not None:
+            _state["bri_all"] = all_v
+        _state["monitors"] = len(mons)
+        update_tray_icon()
+        return all_v, laptop_v, ext_v, len(mons)
+
+
+# ---------------------------------------------------------------------------
+# Built-in Circadian Auto-Brightness (works both Online with HA & Offline!)
+# ---------------------------------------------------------------------------
+def compute_circadian_brightness() -> int:
+    lt = time.localtime()
+    h = lt.tm_hour + lt.tm_min / 60.0
+    if h < 6.5 or h >= 23.0:
+        return 4
+    if h < 9.5:
+        return round(4 + (h - 6.5) / 3.0 * 86)    # 06:30->09:30: 4% -> 90%
+    if h < 17.0:
+        return 90
+    # 17:00->23:00: smooth ramp down 90% -> 4%
+    return round(90 - (h - 17.0) / 6.0 * 86)
+
+
+def set_auto_brightness(enabled: bool, manual_pause: bool = False) -> None:
+    _state["auto_brightness"] = bool(enabled)
+    if enabled:
+        _state["auto_paused"] = False
+        target = compute_circadian_brightness()
+        set_brightness_target("all", target, from_auto=True)
+    else:
+        _state["auto_paused"] = bool(manual_pause)
+    try:
+        cfg = load_config()
+        cfg["auto_brightness"] = bool(enabled)
+        CONFIG_PATH.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+    if _mqtt_client and _state["mqtt_connected"]:
+        _mqtt_client.publish(f"{PREFIX}/auto_brightness", "ON" if enabled else "OFF", retain=True)
+    update_tray_icon()
+    log.info("Auto-brightness %s (paused=%s)", "ON" if enabled else "OFF", _state["auto_paused"])
+
+
+def toggle_auto_brightness() -> None:
+    new_val = not _state["auto_brightness"]
+    set_auto_brightness(new_val, manual_pause=False)
+    if new_val:
+        set_lg32_sync(True)
+
+
+def set_lg32_sync(enabled: bool) -> None:
+    _state["lg32_sync"] = bool(enabled)
+    if _mqtt_client and _state["mqtt_connected"]:
+        _mqtt_client.publish(f"{PREFIX}/lg32_sync", "ON" if enabled else "OFF", retain=True)
+    update_tray_icon()
+    log.info("LG32 sync %s", "ON" if enabled else "OFF")
+
+
+def toggle_lg32_sync() -> None:
+    set_lg32_sync(not _state["lg32_sync"])
+
+
+def set_brightness_target(target: str, pct: int, from_auto: bool = False) -> None:
+    pct = max(0, min(100, int(round(float(pct)))))
+    if not from_auto and _state["auto_brightness"]:
+        # Manual brightness change pauses auto-brightness while PC stays online
+        _state["auto_brightness"] = False
+        _state["auto_paused"] = True
+        if _mqtt_client and _state["mqtt_connected"]:
+            _mqtt_client.publish(f"{PREFIX}/auto_brightness", "OFF", retain=True)
+        log.info("Manual brightness change (%s%%) paused auto-brightness", pct)
+    with _brightness_lock:
+        laptop_idx, ext_idx, _, _ = _find_monitor_indices()
+        try:
+            if target == "all":
+                if laptop_idx is not None:
+                    try:
+                        sbc.set_brightness(pct, display=laptop_idx)
+                        _state["bri_laptop"] = pct
+                    except Exception:
+                        pass
+                if ext_idx is not None:
+                    try:
+                        sbc.set_brightness(pct, display=ext_idx)
+                        _state["bri_ext"] = pct
+                    except Exception:
+                        pass
+                _state["bri_all"] = pct
+            elif target == "laptop" and laptop_idx is not None:
+                sbc.set_brightness(pct, display=laptop_idx)
+                _state["bri_laptop"] = pct
+                _state["bri_all"] = round((_state["bri_laptop"] + _state["bri_ext"]) / 2) if _state["has_ext"] else pct
+            elif target in ("lg", "ext") and ext_idx is not None:
+                sbc.set_brightness(pct, display=ext_idx)
+                _state["bri_ext"] = pct
+                _state["bri_all"] = round((_state["bri_laptop"] + _state["bri_ext"]) / 2) if _state["has_laptop"] else pct
+        except Exception as ex:
+            log.error("Set brightness (%s=%s) error: %s", target, pct, ex)
+    update_tray_icon()
+    if _mqtt_client and _state["mqtt_connected"]:
+        _mqtt_client.publish(f"{PREFIX}/brightness", str(_state["bri_all"]), retain=True)
+        if _state["has_laptop"]:
+            _mqtt_client.publish(f"{PREFIX}/brightness_laptop", str(_state["bri_laptop"]), retain=True)
+        if _state["has_ext"]:
+            _mqtt_client.publish(f"{PREFIX}/brightness_lg", str(_state["bri_ext"]), retain=True)
+
+
+def get_active_window() -> str:
+    try:
+        hwnd = win32gui.GetForegroundWindow()
+        title = win32gui.GetWindowText(hwnd) if hwnd else ""
+        return (title.strip()[:250]) or "Pulpit"
+    except Exception:
+        return "Nieznane"
+
+
+# ---------------------------------------------------------------------------
+# Dynamic System Tray Icon (brightness + Auto 'A' + Synchro 'S' + Offline dot!)
+# ---------------------------------------------------------------------------
+def make_tray_image(val: int, connected: bool, auto_on: bool = False, lg32_sync: bool = False) -> Image.Image:
+    size = 64
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    bg = (24, 32, 44, 255) if connected else (65, 24, 28, 255)
+    if auto_on:
+        ring = (76, 175, 80, 255) if connected else (41, 182, 246, 255)
+    elif lg32_sync:
+        ring = (66, 165, 245, 255) if connected else (239, 83, 80, 255)
+    else:
+        ring = (255, 193, 7, 255) if connected else (239, 83, 80, 255)
+    draw.rounded_rectangle([2, 2, size - 3, size - 3], radius=14, fill=bg, outline=ring, width=5)
+
+    text = str(max(0, min(100, int(val))))
+    font_size = 25 if len(text) == 3 else 33
+    try:
+        font = ImageFont.truetype("C:/Windows/Fonts/segoeuib.ttf", font_size)
+        badge_font = ImageFont.truetype("C:/Windows/Fonts/segoeuib.ttf", 17)
+    except Exception:
+        font = ImageFont.load_default()
+        badge_font = font
+    bbox = draw.textbbox((0, 0), text, font=font)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    tx = (size - tw) // 2 - bbox[0]
+    ty = (size - th) // 2 - bbox[1] + (4 if (auto_on or lg32_sync) else -1)
+    draw.text((tx, ty), text, fill=(255, 255, 255, 255), font=font)
+
+    # Top-left blue 'S' badge when LG32 Sync is active
+    if lg32_sync:
+        draw.ellipse([0, 0, 23, 23], fill=(25, 118, 210, 255), outline=(255, 255, 255, 220), width=2)
+        draw.text((7, 1), "S", fill=(255, 255, 255, 255), font=badge_font)
+
+    # Top-right green/cyan 'A' badge when Auto-Brightness is active
+    if auto_on:
+        badge_bg = (46, 125, 50, 255) if connected else (2, 136, 209, 255)
+        draw.ellipse([size - 24, 0, size - 1, 23], fill=badge_bg, outline=(255, 255, 255, 220), width=2)
+        draw.text((size - 18, 1), "A", fill=(255, 255, 255, 255), font=badge_font)
+
+    # Bottom-right red dot when Offline from Home Assistant
+    if not connected:
+        draw.ellipse([size - 18, size - 18, size - 2, size - 2], fill=(239, 83, 80, 255), outline=(255, 255, 255, 220), width=2)
+
+    return img
+
+
+def update_tray_icon():
+    global _tray_icon
+    if _tray_icon is None or not getattr(_tray_icon, "visible", False):
+        return
+    try:
+        bri = _state["bri_ext"] if _state["has_ext"] else _state["bri_all"]
+        _tray_icon.icon = make_tray_image(bri, _state["mqtt_connected"], _state["auto_brightness"], _state["lg32_sync"])
+        ha_str = "Online" if _state["mqtt_connected"] else "OFFLINE"
+        auto_str = "A:WL" if _state["auto_brightness"] else "A:WYL"
+        sync_str = "S:WL" if _state["lg32_sync"] else "S:WYL"
+        tip = (
+            f"WinLink ({ha_str} | {auto_str} {sync_str}) | Jasn:{bri}% Glos:{_state['volume']}% | "
+            f"CPU:{_state['cpu']:.0f}% RAM:{_state['ram']:.0f}% GPU:{_state['gpu']:.0f}%"
+        )
+        _tray_icon.title = tip[:124]
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Mouse Wheel over System Tray Icon -> Smooth Brightness Control (+/- 5%)
+# Uses WM_MOUSEMOVE notifications on the tray icon itself (100% DPI/Win11 safe)
+# ---------------------------------------------------------------------------
+class _MSLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("pt", wt.POINT), ("mouseData", wt.DWORD), ("flags", wt.DWORD),
+        ("time", wt.DWORD), ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+_scroll_lock = threading.Lock()
+_scroll_pending = {"val": None}
+_scroll_event = threading.Event()
+_hover_state = {"ts": 0.0, "x": -9999, "y": -9999}
+_hook_proc_ref = None
+
+
+def _patch_tray_hover_tracking(icon):
+    """Use fixed tray icon ID (so Windows 11 remembers taskbar pin!) and track hover for scroll."""
+    from pystray._util import win32 as _pystray_win32
+    WM_MOUSEMOVE = 0x0200
+    FIXED_TRAY_ID = 1001
+
+    def _fixed_message(code, flags, **kwargs):
+        _pystray_win32.Shell_NotifyIcon(code, _pystray_win32.NOTIFYICONDATAW(
+            cbSize=ctypes.sizeof(_pystray_win32.NOTIFYICONDATAW),
+            hWnd=icon._hwnd,
+            hID=FIXED_TRAY_ID,
+            uFlags=flags,
+            **kwargs))
+
+    icon._message = _fixed_message
+
+    orig_on_notify = icon._on_notify
+    WM_LBUTTONUP = 0x0202
+    WM_LBUTTONDBLCLK = 0x0203
+    click_state = {"last_up": 0.0, "timer": None}
+
+    def _wrapped_on_notify(wparam, lparam):
+        if lparam == WM_MOUSEMOVE:
+            pt = wt.POINT()
+            if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+                _hover_state["ts"] = time.monotonic()
+                _hover_state["x"] = pt.x
+                _hover_state["y"] = pt.y
+            return 0
+        if lparam == WM_LBUTTONDBLCLK:
+            if click_state["timer"] is not None:
+                click_state["timer"].cancel()
+                click_state["timer"] = None
+            click_state["last_up"] = 0.0
+            threading.Thread(target=toggle_auto_brightness, daemon=True).start()
+            return 0
+        if lparam == WM_LBUTTONUP:
+            now = time.monotonic()
+            if (now - click_state["last_up"]) < 0.35:
+                if click_state["timer"] is not None:
+                    click_state["timer"].cancel()
+                    click_state["timer"] = None
+                click_state["last_up"] = 0.0
+                threading.Thread(target=toggle_auto_brightness, daemon=True).start()
+            else:
+                click_state["last_up"] = now
+                t = threading.Timer(0.28, open_slider_popup)
+                t.daemon = True
+                click_state["timer"] = t
+                t.start()
+            return 0
+        return orig_on_notify(wparam, lparam)
+
+    icon._on_notify = _wrapped_on_notify
+    if hasattr(icon, "_message_handlers"):
+        icon._message_handlers[_pystray_win32.WM_NOTIFY] = _wrapped_on_notify
+
+
+def _scroll_brightness_worker():
+    while not _stop_event.is_set():
+        if not _scroll_event.wait(0.5):
+            continue
+        _scroll_event.clear()
+        time.sleep(0.06)  # Coalesce rapid wheel notches
+        with _scroll_lock:
+            val = _scroll_pending["val"]
+            _scroll_pending["val"] = None
+        if val is not None:
+            set_brightness_target("all", val)
+
+
+def _start_tray_scroll_hook():
+    global _hook_proc_ref
+    WH_MOUSE_LL = 14
+    WM_MOUSEWHEEL = 0x020A
+
+    user32 = ctypes.windll.user32
+    HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wt.WPARAM, wt.LPARAM)
+    user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wt.HINSTANCE, wt.DWORD]
+    user32.SetWindowsHookExW.restype = wt.HHOOK
+    user32.CallNextHookEx.argtypes = [wt.HHOOK, ctypes.c_int, wt.WPARAM, wt.LPARAM]
+    user32.CallNextHookEx.restype = ctypes.c_ssize_t
+    user32.UnhookWindowsHookEx.argtypes = [wt.HHOOK]
+
+    def _on_mouse(nCode, wParam, lParam):
+        if nCode >= 0 and wParam == WM_MOUSEWHEEL and _tray_icon is not None and getattr(_tray_icon, "visible", False):
+            try:
+                now = time.monotonic()
+                if (now - _hover_state["ts"]) < 3.0:
+                    pt = wt.POINT()
+                    if user32.GetCursorPos(ctypes.byref(pt)):
+                        if abs(pt.x - _hover_state["x"]) <= 40 and abs(pt.y - _hover_state["y"]) <= 40:
+                            _hover_state["ts"] = now  # Keep hover alive while scrolling
+                            ms = ctypes.cast(lParam, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
+                            delta = ctypes.c_short((ms.mouseData >> 16) & 0xFFFF).value
+                            step = 5 if delta > 0 else -5
+                            with _scroll_lock:
+                                cur = _scroll_pending["val"] if _scroll_pending["val"] is not None else _state["bri_all"]
+                                nxt = max(0, min(100, cur + step))
+                                _scroll_pending["val"] = nxt
+                                _state["bri_all"] = nxt
+                                if _state["has_ext"]:
+                                    _state["bri_ext"] = nxt
+                                if _state["has_laptop"]:
+                                    _state["bri_laptop"] = nxt
+                            _scroll_event.set()
+                            threading.Thread(target=update_tray_icon, daemon=True).start()
+                            return 1  # Consume wheel event over tray icon
+            except Exception:
+                pass
+        return user32.CallNextHookEx(None, nCode, wParam, lParam)
+
+    def _hook_thread():
+        global _hook_proc_ref
+        _hook_proc_ref = HOOKPROC(_on_mouse)
+        hhook = user32.SetWindowsHookExW(WH_MOUSE_LL, _hook_proc_ref, None, 0)
+        if not hhook:
+            log.warning("Tray scroll hook failed to install")
+            return
+        log.info("Tray scroll-wheel brightness hook active (hover-tracked)")
+        msg = wt.MSG()
+        while not _stop_event.is_set() and user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+        user32.UnhookWindowsHookEx(hhook)
+
+    threading.Thread(target=_scroll_brightness_worker, daemon=True).start()
+    threading.Thread(target=_hook_thread, daemon=True).start()
+
+
+# ---------------------------------------------------------------------------
+# Dedicated Single-Thread Tkinter UI Loop (prevents tcl86t.dll thread crashes!)
+# ---------------------------------------------------------------------------
+def _start_ui_thread():
+    def _ui_loop():
+        global _tk_root
+        _tk_root = tk.Tk()
+        _tk_root.withdraw()
+
+        def _drain():
+            try:
+                if TRIGGER_PATH.exists():
+                    try:
+                        TRIGGER_PATH.unlink()
+                    except Exception:
+                        pass
+                    _show_slider_popup_on_ui()
+                while True:
+                    action = _ui_queue.get_nowait()
+                    if action == "popup":
+                        _show_slider_popup_on_ui()
+                    elif action == "settings":
+                        _show_settings_window_on_ui()
+                    elif action == "quit":
+                        _tk_root.destroy()
+                        return
+            except queue.Empty:
+                pass
+            except Exception as ex:
+                log.error("UI action error: %s", ex)
+            if not _stop_event.is_set():
+                _tk_root.after(80, _drain)
+            else:
+                try:
+                    _tk_root.destroy()
+                except Exception:
+                    pass
+
+        _tk_root.after(60, _drain)
+        _tk_root.mainloop()
+
+    threading.Thread(target=_ui_loop, daemon=True, name="WinLinkUI").start()
+
+
+def open_slider_popup():
+    _ui_queue.put("popup")
+
+
+def open_settings_window():
+    _ui_queue.put("settings")
+
+
+# ---------------------------------------------------------------------------
+# Floating Dark Slider Popup (CPU/RAM/GPU + Sliders + Media + Power!)
+# ---------------------------------------------------------------------------
+def _show_slider_popup_on_ui():
+    global _popup_root
+    if _popup_root is not None:
+        try:
+            _popup_root.lift()
+            _popup_root.focus_force()
+            return
+        except Exception:
+            _popup_root = None
+
+    root = tk.Toplevel(_tk_root)
+    _popup_root = root
+    root.title(f"WinLink — {HOSTNAME}")
+    root.configure(bg="#181c24")
+    root.attributes("-topmost", True)
+    root.resizable(False, False)
+
+    w, h = 365, 445
+    sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+    root.geometry(f"{w}x{h}+{sw - w - 16}+{sh - h - 60}")
+
+    style = ttk.Style(root)
+    style.theme_use("clam")
+    style.configure("TScale", background="#181c24", troughcolor="#2c3340", sliderthickness=16)
+
+    # Header
+    hdr = tk.Frame(root, bg="#181c24")
+    hdr.pack(fill="x", padx=14, pady=(10, 4))
+    tk.Label(hdr, text=f"WinLink · {HOSTNAME}", fg="#ffffff", bg="#181c24", font=("Segoe UI", 11, "bold")).pack(side="left")
+    tk.Button(
+        hdr, text="⚙", bg="#263042", fg="#d0d7e2", activebackground="#3a4963",
+        activeforeground="#ffffff", relief="flat", font=("Segoe UI", 10, "bold"),
+        padx=6, pady=0, command=open_settings_window,
+    ).pack(side="right", padx=(6, 0))
+    tk.Label(
+        hdr,
+        text="● HA Online" if _state["mqtt_connected"] else "● HA Offline",
+        fg="#4caf50" if _state["mqtt_connected"] else "#ef5350",
+        bg="#181c24", font=("Segoe UI", 9, "bold"),
+    ).pack(side="right")
+
+    # Live CPU / RAM / GPU metrics bar
+    mbar = tk.Frame(root, bg="#212733", highlightthickness=1, highlightbackground="#2f3848")
+    mbar.pack(fill="x", padx=14, pady=(4, 6))
+    cpu_var = tk.StringVar(master=root, value=f"CPU  {_state['cpu']:.0f}%")
+    ram_var = tk.StringVar(master=root, value=f"RAM  {_state['ram']:.0f}%")
+    gpu_var = tk.StringVar(master=root, value=f"GPU  {_state['gpu']:.0f}%")
+    tk.Label(mbar, textvariable=cpu_var, fg="#42a5f5", bg="#212733", font=("Segoe UI", 9, "bold")).pack(side="left", expand=True, pady=5)
+    tk.Label(mbar, textvariable=ram_var, fg="#ab47bc", bg="#212733", font=("Segoe UI", 9, "bold")).pack(side="left", expand=True, pady=5)
+    tk.Label(mbar, textvariable=gpu_var, fg="#66bb6a", bg="#212733", font=("Segoe UI", 9, "bold")).pack(side="left", expand=True, pady=5)
+
+    timers = {}
+    last_user_edit = {"all": 0.0, "ext": 0.0, "laptop": 0.0, "vol": 0.0}
+    syncing_ui = {"active": False}
+
+    def set_slider_ui(var, lbl, val):
+        if var is None or lbl is None:
+            return
+        iv = max(0, min(100, int(round(val))))
+        syncing_ui["active"] = True
+        try:
+            var.set(float(iv))
+            lbl.set(f"{iv}%")
+        finally:
+            syncing_ui["active"] = False
+
+    def add_slider(key, label_text, init_val, color, on_commit, on_live=None):
+        row = tk.Frame(root, bg="#181c24")
+        row.pack(fill="x", padx=14, pady=3)
+        top = tk.Frame(row, bg="#181c24")
+        top.pack(fill="x")
+        tk.Label(top, text=label_text, fg="#d0d7e2", bg="#181c24", font=("Segoe UI", 9)).pack(side="left")
+        val_var = tk.StringVar(master=root, value=f"{init_val}%")
+        tk.Label(top, textvariable=val_var, fg=color, bg="#181c24", font=("Segoe UI", 9, "bold")).pack(side="right")
+        var = tk.DoubleVar(master=root, value=float(init_val))
+
+        def _changed(v):
+            if syncing_ui["active"]:
+                return
+            iv = int(round(float(v)))
+            val_var.set(f"{iv}%")
+            last_user_edit[key] = time.monotonic()
+            if on_live:
+                on_live(iv)
+            if key in timers:
+                root.after_cancel(timers[key])
+            timers[key] = root.after(
+                100, lambda val=iv: threading.Thread(target=on_commit, args=(val,), daemon=True).start()
+            )
+
+        ttk.Scale(row, from_=0, to=100, variable=var, command=_changed).pack(fill="x", pady=(1, 2))
+        return var, val_var
+
+    v_ext = l_ext = v_lap = l_lap = None
+
+    def on_all_live(iv):
+        now = time.monotonic()
+        last_user_edit["ext"] = now
+        last_user_edit["laptop"] = now
+        set_slider_ui(v_ext, l_ext, iv)
+        set_slider_ui(v_lap, l_lap, iv)
+
+    def on_sub_live(_iv):
+        last_user_edit["all"] = time.monotonic()
+        vals = []
+        if v_ext is not None:
+            vals.append(v_ext.get())
+        if v_lap is not None:
+            vals.append(v_lap.get())
+        if vals:
+            set_slider_ui(v_all, l_all, round(sum(vals) / len(vals)))
+
+    v_all, l_all = add_slider("all", "Jasność (Wszystkie)", _state["bri_all"], "#ffc107", lambda v: set_brightness_target("all", v), on_live=on_all_live)
+    if _state["has_ext"]:
+        v_ext, l_ext = add_slider("ext", f"{_state['ext_name']} (DDC/CI)", _state["bri_ext"], "#ffb74d", lambda v: set_brightness_target("ext", v), on_live=on_sub_live)
+    if _state["has_laptop"]:
+        v_lap, l_lap = add_slider("laptop", "Ekran Laptopa", _state["bri_laptop"], "#ffd54f", lambda v: set_brightness_target("laptop", v), on_live=on_sub_live)
+    v_vol, l_vol = add_slider("vol", "Głośność Windows", _state["volume"], "#26c6da", lambda v: set_volume(v))
+
+    def refresh_popup_live():
+        if _popup_root is None:
+            return
+        try:
+            cpu_var.set(f"CPU  {_state['cpu']:.0f}%")
+            ram_var.set(f"RAM  {_state['ram']:.0f}%")
+            gpu_var.set(f"GPU  {_state['gpu']:.0f}%")
+
+            vol, _, _ = get_audio_state()
+            now = time.monotonic()
+            if vol is not None and (now - last_user_edit["vol"]) > 1.2:
+                if int(round(v_vol.get())) != vol:
+                    set_slider_ui(v_vol, l_vol, vol)
+            if (now - last_user_edit["all"]) > 1.5:
+                if int(round(v_all.get())) != _state["bri_all"]:
+                    set_slider_ui(v_all, l_all, _state["bri_all"])
+            if v_ext is not None and (now - last_user_edit["ext"]) > 1.5:
+                if int(round(v_ext.get())) != _state["bri_ext"]:
+                    set_slider_ui(v_ext, l_ext, _state["bri_ext"])
+            if v_lap is not None and (now - last_user_edit["laptop"]) > 1.5:
+                if int(round(v_lap.get())) != _state["bri_laptop"]:
+                    set_slider_ui(v_lap, l_lap, _state["bri_laptop"])
+
+            root.after(600, refresh_popup_live)
+        except Exception:
+            pass
+
+    root.after(600, refresh_popup_live)
+
+    # Quick brightness presets row
+    prow = tk.Frame(root, bg="#181c24")
+    prow.pack(fill="x", padx=14, pady=(6, 4))
+
+    def preset(val):
+        now = time.monotonic()
+        last_user_edit["all"] = now
+        last_user_edit["ext"] = now
+        last_user_edit["laptop"] = now
+        set_slider_ui(v_all, l_all, val)
+        set_slider_ui(v_ext, l_ext, val)
+        set_slider_ui(v_lap, l_lap, val)
+        threading.Thread(target=set_brightness_target, args=("all", val), daemon=True).start()
+
+    for p in (20, 50, 80, 100):
+        tk.Button(
+            prow, text=f"{p}%", bg="#263042", fg="#ffffff", activebackground="#3a4963",
+            activeforeground="#ffffff", relief="flat", font=("Segoe UI", 9, "bold"),
+            command=lambda val=p: preset(val),
+        ).pack(side="left", expand=True, fill="x", padx=2)
+
+    def btn(parent, text, bg, abg, fn):
+        tk.Button(
+            parent, text=text, bg=bg, fg="#ffffff", activebackground=abg,
+            activeforeground="#ffffff", relief="flat", font=("Segoe UI", 9, "bold"),
+            command=lambda: threading.Thread(target=fn, daemon=True).start(),
+        ).pack(side="left", expand=True, fill="x", padx=2)
+
+    # Media controls row (Prev / Play-Pause / Next)
+    medrow = tk.Frame(root, bg="#181c24")
+    medrow.pack(fill="x", padx=14, pady=(4, 4))
+    btn(medrow, "⏮ Poprzedni", "#1e3a5f", "#2b5285", lambda: send_media_key(VK_MEDIA_PREV_TRACK))
+    btn(medrow, "⏯ Play / Pauza", "#1e4d3b", "#296b52", lambda: send_media_key(VK_MEDIA_PLAY_PAUSE))
+    btn(medrow, "Następny ⏭", "#1e3a5f", "#2b5285", lambda: send_media_key(VK_MEDIA_NEXT_TRACK))
+
+    # Action buttons row (Mute, Screen Off, Lock, Sleep!)
+    arow = tk.Frame(root, bg="#181c24")
+    arow.pack(fill="x", padx=14, pady=(4, 10))
+    btn(arow, "Wycisz", "#1f4247", "#2b5c63", lambda: set_mute(not _state["muted"]))
+    btn(arow, "Wygaś", "#3d2845", "#593a66", screen_off)
+    btn(arow, "Blokuj", "#2d3548", "#414d69", lock_screen)
+    btn(arow, "Uśpij", "#6b3b1f", "#8f4f2a", lambda: suspend_pc(False))
+
+    def on_close():
+        global _popup_root
+        if _popup_root is not None:
+            _popup_root = None
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
+    def on_focus_out(_event):
+        def _check():
+            if _popup_root is not None:
+                try:
+                    if root.focus_displayof() is None:
+                        on_close()
+                except Exception:
+                    pass
+        root.after(120, _check)
+
+    root.protocol("WM_DELETE_WINDOW", on_close)
+    root.bind("<Escape>", lambda e: on_close())
+    root.bind("<FocusOut>", on_focus_out)
+    root.update_idletasks()
+    pw = max(370, root.winfo_reqwidth() + 24)
+    ph = root.winfo_reqheight() + 14
+    sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+    root.geometry(f"{pw}x{ph}+{sw - pw - 16}+{sh - ph - 60}")
+    root.after(50, root.focus_force)
+
+
+def _show_settings_window_on_ui():
+    global _settings_root
+    if _settings_root is not None:
+        try:
+            _settings_root.lift()
+            _settings_root.focus_force()
+            return
+        except Exception:
+            _settings_root = None
+
+    cfg = load_config()
+    win = tk.Toplevel(_tk_root)
+    _settings_root = win
+    win.title("WinLink — Ustawienia")
+    win.configure(bg="#181c24")
+    win.attributes("-topmost", True)
+    win.resizable(True, True)
+
+    tk.Label(win, text="⚙ Ustawienia WinLink", fg="#ffffff", bg="#181c24", font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=16, pady=(12, 6))
+
+    def add_field(label, value, show=None):
+        f = tk.Frame(win, bg="#181c24")
+        f.pack(fill="x", padx=16, pady=2)
+        tk.Label(f, text=label, fg="#b0bac9", bg="#181c24", font=("Segoe UI", 9)).pack(anchor="w")
+        var = tk.StringVar(master=win, value=str(value))
+        ent = tk.Entry(
+            f, textvariable=var, bg="#232a36", fg="#ffffff", insertbackground="#ffffff",
+            relief="flat", font=("Segoe UI", 10), show=show or "",
+        )
+        ent.pack(fill="x", ipady=3, pady=(1, 0))
+        return var, ent
+
+    v_host, _ = add_field("Broker MQTT (IP / host)", cfg.get("host", "192.168.1.70"))
+    v_port, _ = add_field("Port MQTT", cfg.get("port", 1883))
+    v_user, _ = add_field("Użytkownik MQTT", cfg.get("user", ""))
+    v_pass, e_pass = add_field("Hasło MQTT", cfg.get("password", ""), show="•")
+
+    show_pw = tk.BooleanVar(master=win, value=False)
+    tk.Checkbutton(
+        win, text="Pokaż hasło", variable=show_pw, bg="#181c24", fg="#b0bac9",
+        selectcolor="#232a36", activebackground="#181c24", activeforeground="#ffffff",
+        font=("Segoe UI", 8), command=lambda: e_pass.config(show="" if show_pw.get() else "•"),
+    ).pack(anchor="w", padx=14, pady=(0, 2))
+
+    v_name, _ = add_field("Nazwa urządzenia w Home Assistant", cfg.get("device_name", HOSTNAME))
+    v_poll, _ = add_field("Interwał odświeżania (sekundy)", cfg.get("poll_interval", 4))
+
+    v_auto = tk.BooleanVar(master=win, value=get_autostart_enabled())
+    tk.Checkbutton(
+        win, text="Uruchamiaj automatycznie przy starcie Windows", variable=v_auto,
+        bg="#181c24", fg="#d0d7e2", selectcolor="#232a36",
+        activebackground="#181c24", activeforeground="#ffffff", font=("Segoe UI", 9),
+    ).pack(anchor="w", padx=14, pady=(6, 2))
+
+    v_ka = tk.BooleanVar(master=win, value=bool(cfg.get("audio_keepalive", True)))
+    tk.Checkbutton(
+        win, text="Audio Keep-Alive (brak opóźnienia dźwięku po pauzie)", variable=v_ka,
+        bg="#181c24", fg="#d0d7e2", selectcolor="#232a36",
+        activebackground="#181c24", activeforeground="#ffffff", font=("Segoe UI", 9),
+    ).pack(anchor="w", padx=14, pady=(0, 2))
+
+    v_rem = tk.BooleanVar(master=win, value=bool(cfg.get("remote_input", True)))
+    tk.Checkbutton(
+        win, text="Zdalny Touchpad i Klawiatura (serwer WWW :8765)", variable=v_rem,
+        bg="#181c24", fg="#d0d7e2", selectcolor="#232a36",
+        activebackground="#181c24", activeforeground="#ffffff", font=("Segoe UI", 9),
+    ).pack(anchor="w", padx=14, pady=(0, 2))
+
+    v_lhm = tk.BooleanVar(master=win, value=bool(cfg.get("lhm_enabled", True)))
+    tk.Checkbutton(
+        win, text="Odczyt czujników sprzętowych (LibreHardwareMonitor :8085)", variable=v_lhm,
+        bg="#181c24", fg="#d0d7e2", selectcolor="#232a36",
+        activebackground="#181c24", activeforeground="#ffffff", font=("Segoe UI", 9),
+    ).pack(anchor="w", padx=14, pady=(0, 4))
+
+    tk.Label(win, text="Wysyłane parametry do Home Assistant:", fg="#b0bac9", bg="#181c24", font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=16, pady=(4, 2))
+    pgrid = tk.Frame(win, bg="#181c24")
+    pgrid.pack(fill="x", padx=14, pady=(0, 4))
+    v_s_temps = tk.BooleanVar(master=win, value=bool(cfg.get("send_temps", True)))
+    v_s_power = tk.BooleanVar(master=win, value=bool(cfg.get("send_power", True)))
+    v_s_net = tk.BooleanVar(master=win, value=bool(cfg.get("send_network", True)))
+    v_s_disk = tk.BooleanVar(master=win, value=bool(cfg.get("send_disk", True)))
+    v_s_win = tk.BooleanVar(master=win, value=bool(cfg.get("send_window", True)))
+    for idx_cb, (lbl, var) in enumerate([
+        ("Temp. / Wentylator", v_s_temps),
+        ("Pobór mocy (W)", v_s_power),
+        ("Sieć / Wi-Fi", v_s_net),
+        ("Dysk C (%)", v_s_disk),
+        ("Aktywne okno", v_s_win),
+    ]):
+        tk.Checkbutton(
+            pgrid, text=lbl, variable=var, bg="#181c24", fg="#d0d7e2",
+            selectcolor="#232a36", activebackground="#181c24", activeforeground="#ffffff",
+            font=("Segoe UI", 8),
+        ).grid(row=idx_cb // 2, column=idx_cb % 2, sticky="w", padx=4)
+
+    status_lbl = tk.Label(win, text="", fg="#ef5350", bg="#181c24", font=("Segoe UI", 8))
+    status_lbl.pack(anchor="w", padx=16)
+
+    def on_close():
+        global _settings_root
+        if _settings_root is not None:
+            _settings_root = None
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+    def on_save():
+        try:
+            port = int(v_port.get().strip() or "1883")
+            poll = max(1, min(60, int(v_poll.get().strip() or "4")))
+        except ValueError:
+            status_lbl.config(text="Port i interwał muszą być liczbami!")
+            return
+        host = v_host.get().strip()
+        if not host:
+            status_lbl.config(text="Podaj adres brokera MQTT!")
+            return
+        new_cfg = {
+            "host": host,
+            "port": port,
+            "user": v_user.get().strip(),
+            "password": v_pass.get(),
+            "device_name": v_name.get().strip() or socket.gethostname(),
+            "poll_interval": poll,
+            "audio_keepalive": bool(v_ka.get()),
+            "remote_input": bool(v_rem.get()),
+            "remote_port": int(cfg.get("remote_port", 8765)),
+            "lhm_enabled": bool(v_lhm.get()),
+            "send_temps": bool(v_s_temps.get()),
+            "send_power": bool(v_s_power.get()),
+            "send_network": bool(v_s_net.get()),
+            "send_disk": bool(v_s_disk.get()),
+            "send_window": bool(v_s_win.get()),
+        }
+        CONFIG_PATH.write_text(json.dumps(new_cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+        set_autostart_enabled(v_auto.get())
+        on_close()
+        threading.Thread(target=restart_self, daemon=True).start()
+
+    brow = tk.Frame(win, bg="#181c24")
+    brow.pack(fill="x", padx=16, pady=(6, 12))
+    tk.Button(
+        brow, text="Zapisz i uruchom ponownie", bg="#2e7d32", fg="#ffffff",
+        activebackground="#388e3c", activeforeground="#ffffff", relief="flat",
+        font=("Segoe UI", 9, "bold"), command=on_save,
+    ).pack(side="left", expand=True, fill="x", padx=(0, 4), ipady=4)
+    tk.Button(
+        brow, text="Anuluj", bg="#2d3548", fg="#ffffff",
+        activebackground="#414d69", activeforeground="#ffffff", relief="flat",
+        font=("Segoe UI", 9, "bold"), command=on_close,
+    ).pack(side="right", padx=(4, 0), ipadx=12, ipady=4)
+
+    win.protocol("WM_DELETE_WINDOW", on_close)
+    win.bind("<Escape>", lambda e: on_close())
+    win.update_idletasks()
+    w = max(400, win.winfo_reqwidth() + 20)
+    h = win.winfo_reqheight() + 16
+    sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+    win.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
+    win.minsize(w, h)
+    win.after(50, win.focus_force)
+
+
+# ---------------------------------------------------------------------------
+# MQTT Discovery & Telemetry Loop
+# ---------------------------------------------------------------------------
+def publish_discovery(client: mqtt.Client) -> None:
+    def disc(comp: str, obj_id: str, payload: dict) -> None:
+        base = {
+            "unique_id": f"{DEV_ID}_{obj_id}",
+            "default_entity_id": f"{comp}.{SLUG}_winlink_{obj_id}",
+            "device": DEVICE_INFO,
+            "availability": [{"topic": AVAIL_TOPIC, "payload_available": "online", "payload_not_available": "offline"}],
+        }
+        base.update(payload)
+        client.publish(f"{DISC_PREFIX}/{comp}/{DEV_ID}/{obj_id}/config", json.dumps(base), retain=True)
+
+    disc("number", "volume", {
+        "name": "Głośność", "icon": "mdi:volume-high",
+        "state_topic": f"{PREFIX}/volume", "command_topic": f"{PREFIX}/cmd/volume",
+        "min": 0, "max": 100, "step": 1, "unit_of_measurement": "%", "mode": "slider",
+    })
+    disc("number", "brightness", {
+        "name": "Jasność (Wszystkie)", "icon": "mdi:brightness-6",
+        "state_topic": f"{PREFIX}/brightness", "command_topic": f"{PREFIX}/cmd/brightness",
+        "min": 0, "max": 100, "step": 1, "unit_of_measurement": "%", "mode": "slider",
+    })
+    if _state["has_laptop"]:
+        disc("number", "brightness_laptop", {
+            "name": "Jasność Laptop", "icon": "mdi:laptop",
+            "state_topic": f"{PREFIX}/brightness_laptop", "command_topic": f"{PREFIX}/cmd/brightness_laptop",
+            "min": 0, "max": 100, "step": 1, "unit_of_measurement": "%", "mode": "slider",
+        })
+    if _state["has_ext"]:
+        disc("number", "brightness_lg", {
+            "name": f"Jasność {_state['ext_name']}", "icon": "mdi:monitor",
+            "state_topic": f"{PREFIX}/brightness_lg", "command_topic": f"{PREFIX}/cmd/brightness_lg",
+            "min": 0, "max": 100, "step": 1, "unit_of_measurement": "%", "mode": "slider",
+        })
+    disc("switch", "mute", {
+        "name": "Wyciszenie", "icon": "mdi:volume-mute",
+        "state_topic": f"{PREFIX}/mute", "command_topic": f"{PREFIX}/cmd/mute",
+        "payload_on": "ON", "payload_off": "OFF",
+    })
+    disc("switch", "auto_brightness", {
+        "name": "Auto jasność", "icon": "mdi:brightness-auto",
+        "state_topic": f"{PREFIX}/auto_brightness", "command_topic": f"{PREFIX}/cmd/auto_brightness",
+        "payload_on": "ON", "payload_off": "OFF",
+    })
+    disc("switch", "lg32_sync", {
+        "name": "Synchro LG32", "icon": "mdi:television-ambient-light",
+        "state_topic": f"{PREFIX}/lg32_sync", "command_topic": f"{PREFIX}/cmd/lg32_sync",
+        "payload_on": "ON", "payload_off": "OFF",
+    })
+
+    for bid, bname, bicon in [
+        ("play_pause", "Play / Pause", "mdi:play-pause"),
+        ("next", "Następny utwór", "mdi:skip-next"),
+        ("prev", "Poprzedni utwór", "mdi:skip-previous"),
+        ("screen_off", "Wygaś ekrany", "mdi:monitor-off"),
+        ("lock", "Zablokuj ekran", "mdi:lock"),
+        ("sleep", "Uśpij", "mdi:power-sleep"),
+        ("hibernate", "Hibernuj", "mdi:snowflake"),
+        ("restart", "Restart", "mdi:restart"),
+        ("shutdown", "Wyłącz", "mdi:power"),
+    ]:
+        disc("button", bid, {"name": bname, "icon": bicon, "command_topic": f"{PREFIX}/cmd/{bid}", "payload_press": "PRESS"})
+
+    disc("binary_sensor", "status", {"name": "Online", "device_class": "connectivity", "state_topic": AVAIL_TOPIC, "payload_on": "online", "payload_off": "offline"})
+    disc("binary_sensor", "audio_playing", {"name": "Odtwarza dźwięk", "icon": "mdi:music-note", "state_topic": f"{PREFIX}/audio_playing", "payload_on": "ON", "payload_off": "OFF"})
+    if psutil.sensors_battery() is not None:
+        disc("binary_sensor", "charging", {"name": "Ładowanie", "device_class": "battery_charging", "state_topic": f"{PREFIX}/charging", "payload_on": "ON", "payload_off": "OFF"})
+
+    cfg_now = load_config()
+    sensors = [
+        ("active_window", "Aktywne okno", "mdi:application", None, None, bool(cfg_now.get("send_window", True))),
+        ("cpu", "CPU", "mdi:cpu-64-bit", "%", None, True),
+        ("cpu_freq", "Taktowanie CPU", "mdi:speedometer", "MHz", "frequency", True),
+        ("ram", "RAM", "mdi:memory", "%", None, True),
+        ("gpu", "GPU", "mdi:expansion-card", "%", None, True),
+        ("disk_c", "Dysk C", "mdi:harddisk", "%", None, bool(cfg_now.get("send_disk", True))),
+        ("net_down", "Pobieranie", "mdi:download-network", "KB/s", None, bool(cfg_now.get("send_network", True))),
+        ("net_up", "Wysyłanie", "mdi:upload-network", "KB/s", None, bool(cfg_now.get("send_network", True))),
+        ("wifi_speed", "Prędkość łącza", "mdi:wifi-arrow-up-down", "Mbps", None, bool(cfg_now.get("send_network", True))),
+        ("power_w", "Moc (bateria)", "mdi:battery-charging", "W", "power", bool(cfg_now.get("send_power", True))),
+        ("cpu_power", "Moc CPU", "mdi:lightning-bolt", "W", "power", bool(cfg_now.get("lhm_enabled", True)) and bool(cfg_now.get("send_power", True))),
+        ("cpu_temp", "Temp. CPU", "mdi:thermometer", "°C", "temperature", bool(cfg_now.get("lhm_enabled", True)) and bool(cfg_now.get("send_temps", True))),
+        ("gpu_temp", "Temp. GPU", "mdi:thermometer", "°C", "temperature", bool(cfg_now.get("lhm_enabled", True)) and bool(cfg_now.get("send_temps", True))),
+        ("disk_temp", "Temp. Dysku", "mdi:harddisk", "°C", "temperature", bool(cfg_now.get("lhm_enabled", True)) and bool(cfg_now.get("send_temps", True))),
+        ("fan_rpm", "Wentylator", "mdi:fan", "RPM", None, bool(cfg_now.get("lhm_enabled", True)) and bool(cfg_now.get("send_temps", True))),
+        ("uptime", "Czas pracy", "mdi:clock-outline", "h", None, True),
+        ("monitors", "Liczba ekranów", "mdi:monitor-multiple", None, None, True),
+    ]
+    if psutil.sensors_battery() is not None:
+        sensors.append(("battery", "Bateria", "mdi:battery", "%", "battery", True))
+
+    for sid, sname, sicon, unit, dclass, enabled in sensors:
+        if not enabled:
+            # Publish empty retained discovery payload so Home Assistant removes disabled sensors cleanly!
+            client.publish(f"{DISC_PREFIX}/sensor/{DEV_ID}/{sid}/config", "", retain=True)
+            continue
+        p = {"name": sname, "icon": sicon, "state_topic": f"{PREFIX}/{sid}"}
+        if unit:
+            p["unit_of_measurement"] = unit
+            p["state_class"] = "measurement"
+        if dclass:
+            p["device_class"] = dclass
+        disc("sensor", sid, p)
+
+    log.info("Published MQTT discovery configs for %s", DEV_NAME)
+
+
+def mqtt_worker(cfg: dict):
+    global _mqtt_client
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"{DEV_ID}_{os.getpid()}")
+    _mqtt_client = client
+    client.username_pw_set(cfg["user"], cfg["password"])
+    client.will_set(AVAIL_TOPIC, "offline", qos=1, retain=True)
+
+    def on_connect(c, userdata, flags, reason_code, properties):
+        if reason_code == 0:
+            _state["mqtt_connected"] = True
+            log.info("Connected to MQTT broker %s:%s", cfg["host"], cfg["port"])
+            c.publish(AVAIL_TOPIC, "online", qos=1, retain=True)
+            c.subscribe(f"{PREFIX}/cmd/#")
+            publish_discovery(c)
+            c.publish(f"{PREFIX}/auto_brightness", "ON" if _state["auto_brightness"] else "OFF", retain=True)
+            c.publish(f"{PREFIX}/lg32_sync", "ON" if _state["lg32_sync"] else "OFF", retain=True)
+            update_tray_icon()
+        else:
+            log.error("MQTT connect failed: %s", reason_code)
+
+    def on_disconnect(c, userdata, flags, reason_code, properties):
+        _state["mqtt_connected"] = False
+        update_tray_icon()
+
+    def on_message(c, userdata, msg):
+        cmd = msg.topic.split("/")[-1]
+        payload = msg.payload.decode("utf-8", errors="ignore").strip()
+        log.info("Command %s = %s", cmd, payload)
+
+        def run_cmd():
+            if cmd == "volume":
+                set_volume(payload)
+            elif cmd == "mute":
+                set_mute(payload.upper() == "ON")
+            elif cmd == "auto_brightness":
+                set_auto_brightness(payload.upper() == "ON")
+            elif cmd == "lg32_sync":
+                set_lg32_sync(payload.upper() == "ON")
+            elif cmd == "brightness":
+                set_brightness_target("all", payload, from_auto=True)
+            elif cmd == "brightness_laptop":
+                set_brightness_target("laptop", payload, from_auto=True)
+            elif cmd in ("brightness_lg", "brightness_ext"):
+                set_brightness_target("ext", payload, from_auto=True)
+            elif cmd == "play_pause":
+                send_media_key(VK_MEDIA_PLAY_PAUSE)
+            elif cmd == "next":
+                send_media_key(VK_MEDIA_NEXT_TRACK)
+            elif cmd == "prev":
+                send_media_key(VK_MEDIA_PREV_TRACK)
+            elif cmd == "screen_off":
+                screen_off()
+            elif cmd == "lock":
+                lock_screen()
+            elif cmd == "sleep":
+                suspend_pc(hibernate=False)
+            elif cmd == "hibernate":
+                suspend_pc(hibernate=True)
+            elif cmd == "restart":
+                c.publish(AVAIL_TOPIC, "offline", qos=1, retain=True)
+                subprocess.Popen(["shutdown", "/r", "/t", "2"])
+            elif cmd == "shutdown":
+                c.publish(AVAIL_TOPIC, "offline", qos=1, retain=True)
+                subprocess.Popen(["shutdown", "/s", "/t", "2"])
+
+        threading.Thread(target=run_cmd, daemon=True).start()
+
+    client.on_connect = on_connect
+    client.on_disconnect = on_disconnect
+    client.on_message = on_message
+    client.reconnect_delay_set(min_delay=2, max_delay=30)
+    client.connect_async(cfg["host"], int(cfg.get("port", 1883)), keepalive=30)
+    client.loop_start()
+
+    prev_net = psutil.net_io_counters()
+    prev_ts = time.monotonic()
+    loop_count = 0
+
+    while not _stop_event.is_set():
+        try:
+            now = time.monotonic()
+            dt = max(0.5, now - prev_ts)
+            if dt > 30:
+                log.info("System resume from sleep detected (dt=%.0fs) — refreshing sensors & MQTT", dt)
+                try:
+                    globals()["_gpu_mon"] = GpuMonitor()
+                except Exception:
+                    pass
+                if cfg.get("audio_keepalive", True):
+                    stop_audio_keepalive()
+                    start_audio_keepalive()
+                # On every resume from sleep, enable Auto-brightness & LG32 sync by default
+                set_auto_brightness(True)
+                set_lg32_sync(True)
+                client.publish(AVAIL_TOPIC, "online", qos=1, retain=True)
+            net = psutil.net_io_counters()
+            down_kbs = round((net.bytes_recv - prev_net.bytes_recv) / 1024.0 / dt, 1)
+            up_kbs = round((net.bytes_sent - prev_net.bytes_sent) / 1024.0 / dt, 1)
+            prev_net, prev_ts = net, now
+
+            vol, muted, playing = get_audio_state()
+            if vol is not None:
+                client.publish(f"{PREFIX}/volume", str(vol), retain=True)
+            if muted is not None:
+                client.publish(f"{PREFIX}/mute", "ON" if muted else "OFF", retain=True)
+            client.publish(f"{PREFIX}/audio_playing", "ON" if playing else "OFF", retain=True)
+
+            cpu = round(psutil.cpu_percent(interval=None), 1)
+            ram = round(psutil.virtual_memory().percent, 1)
+            gpu = _gpu_mon.read()
+            _state["cpu"] = cpu
+            _state["ram"] = ram
+            _state["gpu"] = gpu
+
+            if loop_count % 3 == 0:
+                a, l, e, mcnt = read_brightness()
+                if a is not None: client.publish(f"{PREFIX}/brightness", str(a), retain=True)
+                if l is not None: client.publish(f"{PREFIX}/brightness_laptop", str(l), retain=True)
+                if e is not None: client.publish(f"{PREFIX}/brightness_lg", str(e), retain=True)
+                client.publish(f"{PREFIX}/monitors", str(mcnt), retain=True)
+            else:
+                update_tray_icon()
+
+            if cfg.get("send_window", True):
+                client.publish(f"{PREFIX}/active_window", get_active_window(), retain=True)
+            client.publish(f"{PREFIX}/cpu", str(cpu), retain=True)
+            client.publish(f"{PREFIX}/ram", str(ram), retain=True)
+            client.publish(f"{PREFIX}/gpu", str(gpu), retain=True)
+            if cfg.get("send_disk", True):
+                client.publish(f"{PREFIX}/disk_c", str(round(psutil.disk_usage("C:\\").percent, 1)), retain=True)
+            if cfg.get("send_network", True):
+                client.publish(f"{PREFIX}/net_down", str(down_kbs), retain=True)
+                client.publish(f"{PREFIX}/net_up", str(up_kbs), retain=True)
+                try:
+                    stats = psutil.net_if_stats()
+                    spd = max((s.speed for n, s in stats.items() if s.isup and s.speed > 0 and "loopback" not in n.lower()), default=0)
+                    client.publish(f"{PREFIX}/wifi_speed", str(spd), retain=True)
+                except Exception:
+                    pass
+            if loop_count % 3 == 0:
+                if cfg.get("send_power", True):
+                    try:
+                        import win32com.client
+                        CoInitialize()
+                        wmi_obj = win32com.client.GetObject(r"winmgmts:\\.\root\wmi")
+                        for b in wmi_obj.ExecQuery("SELECT ChargeRate, DischargeRate FROM BatteryStatus"):
+                            mw = max(int(b.ChargeRate or 0), int(b.DischargeRate or 0))
+                            client.publish(f"{PREFIX}/power_w", str(round(mw / 1000.0, 1)), retain=True)
+                            break
+                    except Exception:
+                        pass
+                lhm_freq = None
+                if cfg.get("lhm_enabled", True) and (cfg.get("send_temps", True) or cfg.get("send_power", True)):
+                    lhm = read_lhm_sensors()
+                    lhm_freq = lhm.get("cpu_freq")
+                    for k, v in lhm.items():
+                        if v is not None:
+                            if k == "cpu_power" and not cfg.get("send_power", True):
+                                continue
+                            if k not in ("cpu_power", "cpu_freq") and not cfg.get("send_temps", True):
+                                continue
+                            client.publish(f"{PREFIX}/{k}", str(v), retain=True)
+                if lhm_freq is None:
+                    try:
+                        f = psutil.cpu_freq()
+                        if f and f.current:
+                            client.publish(f"{PREFIX}/cpu_freq", str(round(f.current)), retain=True)
+                    except Exception:
+                        pass
+            client.publish(f"{PREFIX}/uptime", str(round((time.time() - psutil.boot_time()) / 3600.0, 1)), retain=True)
+
+            bat = psutil.sensors_battery()
+            if bat is not None:
+                client.publish(f"{PREFIX}/battery", str(round(bat.percent)), retain=True)
+                client.publish(f"{PREFIX}/charging", "ON" if bat.power_plugged else "OFF", retain=True)
+
+            if loop_count % 12 == 0:
+                if _state["auto_brightness"]:
+                    tgt = compute_circadian_brightness()
+                    if abs(_state["bri_all"] - tgt) >= 2:
+                        set_brightness_target("all", tgt, from_auto=True)
+                if _state["mqtt_connected"]:
+                    client.publish(AVAIL_TOPIC, "online", qos=1, retain=True)
+                    client.publish(f"{PREFIX}/auto_brightness", "ON" if _state["auto_brightness"] else "OFF", retain=True)
+                    client.publish(f"{PREFIX}/lg32_sync", "ON" if _state["lg32_sync"] else "OFF", retain=True)
+
+            loop_count += 1
+        except Exception as ex:
+            log.error("Telemetry loop error: %s", ex)
+        _stop_event.wait(max(1, int(cfg.get("poll_interval", 4))))
+
+    client.publish(AVAIL_TOPIC, "offline", qos=1, retain=True)
+    client.loop_stop()
+    client.disconnect()
+
+
+def main():
+    global _tray_icon
+    if not _ensure_single_instance():
+        log.info("WinLink is already running — signaling existing instance to open popup")
+        try:
+            TRIGGER_PATH.write_text("open", encoding="utf-8")
+        except Exception:
+            pass
+        return
+    cfg = load_config()
+    _state["auto_brightness"] = True
+    _state["lg32_sync"] = True
+    read_brightness()
+    get_audio_state()
+    _state["cpu"] = round(psutil.cpu_percent(interval=None), 1)
+    _state["ram"] = round(psutil.virtual_memory().percent, 1)
+    _state["gpu"] = _gpu_mon.read()
+
+    if cfg.get("audio_keepalive", True):
+        start_audio_keepalive()
+    if cfg.get("remote_input", True):
+        start_remote_input_server(int(cfg.get("remote_port", 8765)))
+    if _state["auto_brightness"]:
+        threading.Thread(target=set_brightness_target, args=("all", compute_circadian_brightness(), True), daemon=True).start()
+    _start_ui_thread()
+    threading.Thread(target=mqtt_worker, args=(cfg,), daemon=True).start()
+
+    def on_quit(icon, item):
+        stop_audio_keepalive()
+        stop_remote_input_server()
+        if _mqtt_client and _state["mqtt_connected"]:
+            _mqtt_client.publish(AVAIL_TOPIC, "offline", qos=1, retain=True)
+            time.sleep(0.15)
+        _stop_event.set()
+        _ui_queue.put("quit")
+        try:
+            icon.stop()
+        except Exception:
+            pass
+        os._exit(0)
+
+    menu = pystray.Menu(
+        pystray.MenuItem("Otwórz panel WinLink", lambda i, it: open_slider_popup(), default=True),
+        pystray.MenuItem(
+            "Auto jasność (Włącz / Wyłącz)",
+            lambda i, it: threading.Thread(target=toggle_auto_brightness, daemon=True).start(),
+            checked=lambda item: _state["auto_brightness"],
+        ),
+        pystray.MenuItem(
+            "Synchro LG32 z VivoBook",
+            lambda i, it: threading.Thread(target=toggle_lg32_sync, daemon=True).start(),
+            checked=lambda item: _state["lg32_sync"],
+        ),
+        pystray.MenuItem("⚙ Ustawienia (MQTT / Autostart)...", lambda i, it: open_settings_window()),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("⏯ Play / Pauza", lambda i, it: threading.Thread(target=send_media_key, args=(VK_MEDIA_PLAY_PAUSE,), daemon=True).start()),
+        pystray.MenuItem("⏭ Następny utwór", lambda i, it: threading.Thread(target=send_media_key, args=(VK_MEDIA_NEXT_TRACK,), daemon=True).start()),
+        pystray.MenuItem("⏮ Poprzedni utwór", lambda i, it: threading.Thread(target=send_media_key, args=(VK_MEDIA_PREV_TRACK,), daemon=True).start()),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Jasność 20%", lambda i, it: threading.Thread(target=set_brightness_target, args=("all", 20), daemon=True).start()),
+        pystray.MenuItem("Jasność 50%", lambda i, it: threading.Thread(target=set_brightness_target, args=("all", 50), daemon=True).start()),
+        pystray.MenuItem("Jasność 80%", lambda i, it: threading.Thread(target=set_brightness_target, args=("all", 80), daemon=True).start()),
+        pystray.MenuItem("Jasność 100%", lambda i, it: threading.Thread(target=set_brightness_target, args=("all", 100), daemon=True).start()),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Wycisz / Odcisz", lambda i, it: threading.Thread(target=set_mute, args=(not _state["muted"],), daemon=True).start()),
+        pystray.MenuItem("Wygaś ekrany", lambda i, it: threading.Thread(target=screen_off, daemon=True).start()),
+        pystray.MenuItem("Zablokuj ekran", lambda i, it: threading.Thread(target=lock_screen, daemon=True).start()),
+        pystray.MenuItem("Uśpij komputer", lambda i, it: threading.Thread(target=suspend_pc, args=(False,), daemon=True).start()),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Zakończ WinLink", on_quit),
+    )
+
+    bri = _state["bri_ext"] if _state["has_ext"] else _state["bri_all"]
+    _tray_icon = pystray.Icon(
+        "WinLink",
+        make_tray_image(bri, False, _state["auto_brightness"], _state["lg32_sync"]),
+        f"WinLink ({HOSTNAME})",
+        menu,
+    )
+
+    def _on_tray_ready(icon):
+        _patch_tray_hover_tracking(icon)
+        icon.visible = True
+        update_tray_icon()
+        _start_tray_scroll_hook()
+        log.info("System tray icon is now VISIBLE (hwnd=%s)", getattr(icon, "_hwnd", None))
+
+    _tray_icon.run(setup=_on_tray_ready)
+
+
+if __name__ == "__main__":
+    main()

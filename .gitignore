@@ -1,0 +1,5 @@
+config.json
+winlink.log
+.venv/
+__pycache__/
+*.pyc
