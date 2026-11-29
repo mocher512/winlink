@@ -793,43 +793,59 @@ def set_mute(mute: bool) -> None:
 
 
 def _find_monitor_indices():
+    """Classify displays by hardware method (WMI = internal laptop, VCP = external DDC/CI including USB-C)."""
     try:
-        mons = sbc.list_monitors()
+        infos = sbc.list_monitors_info(allow_duplicates=True)
     except Exception:
-        mons = []
-    laptop_idx = None
-    ext_idx = None
-    ext_name = "Monitor zew."
-    for idx, name in enumerate(mons):
-        low = name.lower()
-        if any(k in low for k in ("boe", "auo", "cmn", "sdc", "ivo", "sharp", "laptop", "internal")):
-            laptop_idx = idx
-        elif ext_idx is None:
-            ext_idx = idx
-            ext_name = name[:24]
-    return laptop_idx, ext_idx, ext_name, mons
+        try:
+            infos = sbc.list_monitors_info()
+        except Exception:
+            infos = []
+    laptop_mon = None
+    ext_mons = []
+    for m in infos:
+        meth = m.get("method")
+        meth_name = getattr(meth, "__name__", str(meth)).lower()
+        entry = {
+            "index": m.get("index", 0),
+            "method": meth,
+            "name": (m.get("name") or "Monitor")[:24],
+        }
+        if "wmi" in meth_name:
+            if laptop_mon is None:
+                laptop_mon = entry
+        else:
+            ext_mons.append(entry)
+    ext_name = ext_mons[0]["name"] if ext_mons else "Monitor zew."
+    return laptop_mon, ext_mons, ext_name, infos
+
+
+def _read_mon_bri(mon: dict):
+    try:
+        v = sbc.get_brightness(display=mon["index"], method=mon["method"])
+        return int(v[0] if isinstance(v, list) else v)
+    except Exception:
+        return None
+
+
+def _set_mon_bri(mon: dict, pct: int) -> bool:
+    try:
+        sbc.set_brightness(pct, display=mon["index"], method=mon["method"])
+        return True
+    except Exception as ex:
+        log.warning("Set brightness failed for %s (%s): %s", mon.get("name"), mon.get("method"), ex)
+        return False
 
 
 def read_brightness():
     with _brightness_lock:
-        laptop_idx, ext_idx, ext_name, mons = _find_monitor_indices()
-        _state["has_laptop"] = laptop_idx is not None
-        _state["has_ext"] = ext_idx is not None
+        laptop_mon, ext_mons, ext_name, infos = _find_monitor_indices()
+        _state["has_laptop"] = laptop_mon is not None
+        _state["has_ext"] = len(ext_mons) > 0
         _state["ext_name"] = ext_name
-        laptop_v = None
-        ext_v = None
-        if laptop_idx is not None:
-            try:
-                v = sbc.get_brightness(display=laptop_idx)
-                laptop_v = int(v[0] if isinstance(v, list) else v)
-            except Exception:
-                pass
-        if ext_idx is not None:
-            try:
-                v = sbc.get_brightness(display=ext_idx)
-                ext_v = int(v[0] if isinstance(v, list) else v)
-            except Exception:
-                pass
+        laptop_v = _read_mon_bri(laptop_mon) if laptop_mon is not None else None
+        ext_vals = [v for v in (_read_mon_bri(m) for m in ext_mons) if v is not None]
+        ext_v = round(sum(ext_vals) / len(ext_vals)) if ext_vals else None
         vals = [x for x in (laptop_v, ext_v) if x is not None]
         all_v = round(sum(vals) / len(vals)) if vals else _state["bri_all"]
         if laptop_v is not None:
@@ -838,9 +854,9 @@ def read_brightness():
             _state["bri_ext"] = ext_v
         if all_v is not None:
             _state["bri_all"] = all_v
-        _state["monitors"] = len(mons)
+        _state["monitors"] = len(infos)
         update_tray_icon()
-        return all_v, laptop_v, ext_v, len(mons)
+        return all_v, laptop_v, ext_v, len(infos)
 
 
 # ---------------------------------------------------------------------------
@@ -908,30 +924,34 @@ def set_brightness_target(target: str, pct: int, from_auto: bool = False) -> Non
             _mqtt_client.publish(f"{PREFIX}/auto_brightness", "OFF", retain=True)
         log.info("Manual brightness change (%s%%) paused auto-brightness", pct)
     with _brightness_lock:
-        laptop_idx, ext_idx, _, _ = _find_monitor_indices()
+        laptop_mon, ext_mons, ext_name, infos = _find_monitor_indices()
+        _state["has_laptop"] = laptop_mon is not None
+        _state["has_ext"] = len(ext_mons) > 0
+        _state["ext_name"] = ext_name
+        _state["monitors"] = len(infos)
         try:
             if target == "all":
-                if laptop_idx is not None:
-                    try:
-                        sbc.set_brightness(pct, display=laptop_idx)
-                        _state["bri_laptop"] = pct
-                    except Exception:
-                        pass
-                if ext_idx is not None:
-                    try:
-                        sbc.set_brightness(pct, display=ext_idx)
-                        _state["bri_ext"] = pct
-                    except Exception:
-                        pass
+                if laptop_mon is not None and _set_mon_bri(laptop_mon, pct):
+                    _state["bri_laptop"] = pct
+                ext_ok = False
+                for m in ext_mons:
+                    if _set_mon_bri(m, pct):
+                        ext_ok = True
+                if ext_ok:
+                    _state["bri_ext"] = pct
                 _state["bri_all"] = pct
-            elif target == "laptop" and laptop_idx is not None:
-                sbc.set_brightness(pct, display=laptop_idx)
-                _state["bri_laptop"] = pct
-                _state["bri_all"] = round((_state["bri_laptop"] + _state["bri_ext"]) / 2) if _state["has_ext"] else pct
-            elif target in ("lg", "ext") and ext_idx is not None:
-                sbc.set_brightness(pct, display=ext_idx)
-                _state["bri_ext"] = pct
-                _state["bri_all"] = round((_state["bri_laptop"] + _state["bri_ext"]) / 2) if _state["has_laptop"] else pct
+            elif target == "laptop" and laptop_mon is not None:
+                if _set_mon_bri(laptop_mon, pct):
+                    _state["bri_laptop"] = pct
+                    _state["bri_all"] = round((_state["bri_laptop"] + _state["bri_ext"]) / 2) if _state["has_ext"] else pct
+            elif target in ("lg", "ext") and ext_mons:
+                ext_ok = False
+                for m in ext_mons:
+                    if _set_mon_bri(m, pct):
+                        ext_ok = True
+                if ext_ok:
+                    _state["bri_ext"] = pct
+                    _state["bri_all"] = round((_state["bri_laptop"] + _state["bri_ext"]) / 2) if _state["has_laptop"] else pct
         except Exception as ex:
             log.error("Set brightness (%s=%s) error: %s", target, pct, ex)
     update_tray_icon()
