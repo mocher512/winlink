@@ -1,4 +1,3 @@
-﻿#Requires -Version 5.1
 $ErrorActionPreference = "Stop"
 
 Write-Host "==============================================" -ForegroundColor Cyan
@@ -16,34 +15,68 @@ if ($srcScript -and (Test-Path $srcScript)) {
     Invoke-WebRequest -Uri "https://raw.githubusercontent.com/mocher512/winlink/main/winlink.py" -OutFile $dstScript -UseBasicParsing
 }
 
-# 1. Verify or install Python 3.11+ via winget
-$pyCmd = Get-Command python -ErrorAction SilentlyContinue
-if (-not $pyCmd) {
-    Write-Host "[1/5] Instalacja Python 3.11 przez winget..." -ForegroundColor Yellow
+function Find-RealPython {
+    $candidates = @()
+    foreach ($cmd in (Get-Command python -All -ErrorAction SilentlyContinue)) {
+        if ($cmd.Source -and ($cmd.Source -notlike "*\WindowsApps\*")) {
+            $candidates += $cmd.Source
+        }
+    }
+    foreach ($glob in @(
+        "$env:LOCALAPPDATA\Programs\Python\Python3*\python.exe",
+        "$env:ProgramFiles\Python3*\python.exe",
+        "C:\Python3*\python.exe"
+    )) {
+        Get-Item $glob -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | ForEach-Object {
+            $candidates += $_.FullName
+        }
+    }
+    foreach ($exe in ($candidates | Select-Object -Unique)) {
+        if (-not (Test-Path $exe)) { continue }
+        try {
+            $ver = & $exe -c "import sys; print(sys.version_info.major)" 2>$null
+            if ($LASTEXITCODE -eq 0 -and "$ver".Trim() -eq "3") {
+                return $exe
+            }
+        } catch {}
+    }
+    return $null
+}
+
+# 1. Verify or install real Python 3.11+ via winget (ignoring WindowsApps Store stub)
+$realPython = Find-RealPython
+if (-not $realPython) {
+    Write-Host "[1/6] Instalacja Python 3.11 przez winget (może potrwać ~1 min)..." -ForegroundColor Yellow
     winget install --id Python.Python.3.11 -e --source winget --accept-package-agreements --accept-source-agreements
     $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [Environment]::GetEnvironmentVariable("Path", "User")
-    $pyCmd = Get-Command python -ErrorAction SilentlyContinue
-    if (-not $pyCmd) {
-        Write-Error "Zainstaluj Python 3.11+ i uruchom instalator ponownie."
-        exit 1
+    Start-Sleep -Seconds 2
+    $realPython = Find-RealPython
+    if (-not $realPython) {
+        Write-Error "Nie udało się automatycznie znaleźć Pythona 3.11+. Zainstaluj go z python.org i uruchom instalator ponownie."
+        return
     }
 }
-Write-Host "[1/5] Python OK: $($pyCmd.Source)" -ForegroundColor Green
+Write-Host "[1/6] Python OK: $realPython" -ForegroundColor Green
 
 # 2. Stop previous WinLink instance if running
-Get-CimInstance Win32_Process -Filter "Name = 'pythonw.exe'" |
+Get-CimInstance Win32_Process -Filter "Name = 'pythonw.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.CommandLine -like '*winlink*' } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 
-# 3. Create isolated venv
+# 3. Create isolated venv using the verified real Python
 $venvDir = Join-Path $installDir ".venv"
-if (-not (Test-Path (Join-Path $venvDir "Scripts\python.exe"))) {
-    Write-Host "[2/5] Tworzenie środowiska Python (.venv)..." -ForegroundColor Yellow
-    python -m venv $venvDir
+$venvPy = Join-Path $venvDir "Scripts\python.exe"
+if (-not (Test-Path $venvPy)) {
+    Write-Host "[2/6] Tworzenie środowiska Python (.venv)..." -ForegroundColor Yellow
+    & $realPython -m venv $venvDir
+    if (-not (Test-Path $venvPy)) {
+        Write-Error "Nie udało się utworzyć środowiska .venv!"
+        return
+    }
 }
 
-Write-Host "[3/5] Instalacja zależności (paho-mqtt, pycaw, DDC/CI, pystray, Pillow, psutil)..." -ForegroundColor Yellow
-& (Join-Path $venvDir "Scripts\pip.exe") install --quiet --upgrade paho-mqtt pycaw comtypes screen-brightness-control psutil pywin32 pystray Pillow
+Write-Host "[3/6] Instalacja zależności (paho-mqtt, pycaw, DDC/CI, pystray, Pillow, psutil)..." -ForegroundColor Yellow
+& $venvPy -m pip install --quiet --upgrade paho-mqtt pycaw comtypes screen-brightness-control psutil pywin32 pystray Pillow
 
 # 4. MQTT configuration
 $cfgPath = Join-Path $installDir "config.json"
@@ -71,7 +104,7 @@ $cfgObj = @{
 [System.IO.File]::WriteAllText($cfgPath, $cfgObj, [System.Text.UTF8Encoding]::new($false))
 Write-Host "[4/6] Zapisano konfigurację w $cfgPath" -ForegroundColor Green
 
-# 5. Optional/Auto LibreHardwareMonitor for CPU/GPU/Disk Temp, Fan RPM & CPU Power (W) on AC!
+# 5. Optional/Auto LibreHardwareMonitor for CPU/GPU/Disk Temp, Fan RPM & CPU Power (W) on AC
 Write-Host "[5/6] Sprawdzanie LibreHardwareMonitor (temperatury, wentylator, moc CPU)..." -ForegroundColor Yellow
 $lhmFound = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\*LibreHardwareMonitor*", "$env:ProgramFiles\LibreHardwareMonitor*", "$env:LOCALAPPDATA\Programs\LibreHardwareMonitor*" -Filter "LibreHardwareMonitor.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
 if (-not $lhmFound) {
@@ -116,10 +149,7 @@ foreach ($dir in @($startup, $desktop)) {
 }
 $lnkPath = Join-Path $startup 'WinLink.lnk'
 
-Write-Host "[5/5] Uruchamianie WinLink w zasobniku systemowym..." -ForegroundColor Yellow
+Write-Host "[6/6] Uruchamianie WinLink w zasobniku systemowym..." -ForegroundColor Yellow
 explorer.exe $lnkPath
 Start-Sleep -Seconds 3
-
-Write-Host ""
-Write-Host "GOTOWE! WinLink działa w zasobniku (sprawdź strzałkę '^' obok zegara i przeciągnij ikonę z liczbą jasności na pasek zadań)." -ForegroundColor Green
-Write-Host "Nowe urządzenie pojawi się automatycznie w Home Assistant jako: $env:COMPUTERNAME WinLink" -ForegroundColor Cyan
+Write-Host "GOTOWE! Sprawdź ikonę jasności WinLink obok zegara (możesz ją przeciągnąć z ^ na pasek zadań)." -ForegroundColor Green
