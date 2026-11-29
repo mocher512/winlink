@@ -80,6 +80,12 @@ def load_config() -> dict:
         "send_network": True,
         "send_disk": True,
         "send_window": True,
+        "bri_ext_offset": 0,
+        "bri_ext_multiplier": 1.0,
+        "bri_ext_min": 0,
+        "bri_ext_max": 100,
+        "bri_laptop_min": 0,
+        "bri_laptop_max": 100,
     }
     try:
         if CONFIG_PATH.exists():
@@ -104,7 +110,7 @@ DEVICE_INFO = {
     "name": DEV_NAME,
     "manufacturer": "WinLink",
     "model": f"Windows MQTT + Tray Agent ({HOSTNAME})",
-    "sw_version": "2.3.0",
+    "sw_version": "2.4.0",
 }
 
 STARTUP_LNK = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "WinLink.lnk"
@@ -837,6 +843,98 @@ def _set_mon_bri(mon: dict, pct: int) -> bool:
         return False
 
 
+def get_brightness_calibration(cfg: dict | None = None) -> dict:
+    """Return sanitized 2-monitor brightness calibration parameters."""
+    c = cfg if cfg is not None else _cfg
+    try:
+        ext_offset = max(-100, min(100, int(round(float(c.get("bri_ext_offset", 0))))))
+    except Exception:
+        ext_offset = 0
+    try:
+        ext_mult = max(0.1, min(3.0, float(c.get("bri_ext_multiplier", 1.0))))
+    except Exception:
+        ext_mult = 1.0
+    try:
+        ext_min = max(0, min(100, int(round(float(c.get("bri_ext_min", 0))))))
+    except Exception:
+        ext_min = 0
+    try:
+        ext_max = max(0, min(100, int(round(float(c.get("bri_ext_max", 100))))))
+    except Exception:
+        ext_max = 100
+    if ext_min > ext_max:
+        ext_min, ext_max = ext_max, ext_min
+    try:
+        lap_min = max(0, min(100, int(round(float(c.get("bri_laptop_min", 0))))))
+    except Exception:
+        lap_min = 0
+    try:
+        lap_max = max(0, min(100, int(round(float(c.get("bri_laptop_max", 100))))))
+    except Exception:
+        lap_max = 100
+    if lap_min > lap_max:
+        lap_min, lap_max = lap_max, lap_min
+    return {
+        "ext_offset": ext_offset,
+        "ext_multiplier": round(ext_mult, 3),
+        "ext_min": ext_min,
+        "ext_max": ext_max,
+        "laptop_min": lap_min,
+        "laptop_max": lap_max,
+    }
+
+
+def is_brightness_calibration_active(cal: dict | None = None) -> bool:
+    c = cal if cal is not None else get_brightness_calibration()
+    return not (
+        c["ext_offset"] == 0
+        and abs(c["ext_multiplier"] - 1.0) < 1e-6
+        and c["ext_min"] == 0
+        and c["ext_max"] == 100
+        and c["laptop_min"] == 0
+        and c["laptop_max"] == 100
+    )
+
+
+def map_brightness(master_pct: int, cal: dict | None = None) -> tuple[int, int]:
+    """Map master brightness (0-100) to (laptop_pct, ext_pct) using offset, multiplier & min/max."""
+    c = cal if cal is not None else get_brightness_calibration()
+    m = max(0, min(100, int(round(float(master_pct)))))
+    lap = max(c["laptop_min"], min(c["laptop_max"], m))
+    raw_ext = round(m * c["ext_multiplier"] + c["ext_offset"])
+    ext = max(c["ext_min"], min(c["ext_max"], int(raw_ext)))
+    return lap, ext
+
+
+def save_brightness_calibration(cal: dict) -> dict:
+    """Persist brightness calibration into config.json and update live in-memory _cfg."""
+    clean = get_brightness_calibration({
+        "bri_ext_offset": cal.get("ext_offset", 0),
+        "bri_ext_multiplier": cal.get("ext_multiplier", 1.0),
+        "bri_ext_min": cal.get("ext_min", 0),
+        "bri_ext_max": cal.get("ext_max", 100),
+        "bri_laptop_min": cal.get("laptop_min", 0),
+        "bri_laptop_max": cal.get("laptop_max", 100),
+    })
+    updates = {
+        "bri_ext_offset": clean["ext_offset"],
+        "bri_ext_multiplier": clean["ext_multiplier"],
+        "bri_ext_min": clean["ext_min"],
+        "bri_ext_max": clean["ext_max"],
+        "bri_laptop_min": clean["laptop_min"],
+        "bri_laptop_max": clean["laptop_max"],
+    }
+    _cfg.update(updates)
+    try:
+        disk_cfg = load_config()
+        disk_cfg.update(updates)
+        CONFIG_PATH.write_text(json.dumps(disk_cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception as ex:
+        log.error("Save brightness calibration error: %s", ex)
+    log.info("Brightness calibration updated: %s", clean)
+    return clean
+
+
 def read_brightness():
     with _brightness_lock:
         laptop_mon, ext_mons, ext_name, infos = _find_monitor_indices()
@@ -847,7 +945,21 @@ def read_brightness():
         ext_vals = [v for v in (_read_mon_bri(m) for m in ext_mons) if v is not None]
         ext_v = round(sum(ext_vals) / len(ext_vals)) if ext_vals else None
         vals = [x for x in (laptop_v, ext_v) if x is not None]
-        all_v = round(sum(vals) / len(vals)) if vals else _state["bri_all"]
+        cal = get_brightness_calibration()
+        if is_brightness_calibration_active(cal) and vals:
+            exp_lap, exp_ext = map_brightness(_state["bri_all"], cal)
+            lap_ok = laptop_v is None or abs(laptop_v - exp_lap) <= 1
+            ext_ok = ext_v is None or abs(ext_v - exp_ext) <= 1
+            if lap_ok and ext_ok:
+                all_v = _state["bri_all"]
+            elif laptop_v is not None and cal["laptop_min"] < laptop_v < cal["laptop_max"]:
+                all_v = laptop_v
+            elif ext_v is not None and cal["ext_min"] < ext_v < cal["ext_max"] and cal["ext_multiplier"] > 0:
+                all_v = max(0, min(100, round((ext_v - cal["ext_offset"]) / cal["ext_multiplier"])))
+            else:
+                all_v = round(sum(vals) / len(vals))
+        else:
+            all_v = round(sum(vals) / len(vals)) if vals else _state["bri_all"]
         if laptop_v is not None:
             _state["bri_laptop"] = laptop_v
         if ext_v is not None:
@@ -879,8 +991,10 @@ def set_auto_brightness(enabled: bool, manual_pause: bool = False) -> None:
     _state["auto_brightness"] = bool(enabled)
     if enabled:
         _state["auto_paused"] = False
-        target = compute_circadian_brightness()
-        set_brightness_target("all", target, from_auto=True)
+        # Only apply built-in circadian curve when offline; when connected to HA, HA drives brightness!
+        if not _state["mqtt_connected"]:
+            target = compute_circadian_brightness()
+            set_brightness_target("all", target, from_auto=True)
     else:
         _state["auto_paused"] = bool(manual_pause)
     try:
@@ -931,14 +1045,15 @@ def set_brightness_target(target: str, pct: int, from_auto: bool = False) -> Non
         _state["monitors"] = len(infos)
         try:
             if target == "all":
-                if laptop_mon is not None and _set_mon_bri(laptop_mon, pct):
-                    _state["bri_laptop"] = pct
+                lap_pct, ext_pct = map_brightness(pct)
+                if laptop_mon is not None and _set_mon_bri(laptop_mon, lap_pct):
+                    _state["bri_laptop"] = lap_pct
                 ext_ok = False
                 for m in ext_mons:
-                    if _set_mon_bri(m, pct):
+                    if _set_mon_bri(m, ext_pct):
                         ext_ok = True
                 if ext_ok:
-                    _state["bri_ext"] = pct
+                    _state["bri_ext"] = ext_pct
                 _state["bri_all"] = pct
             elif target == "laptop" and laptop_mon is not None:
                 if _set_mon_bri(laptop_mon, pct):
@@ -1025,13 +1140,18 @@ def update_tray_icon():
     if _tray_icon is None or not getattr(_tray_icon, "visible", False):
         return
     try:
-        bri = _state["bri_ext"] if _state["has_ext"] else _state["bri_all"]
+        cal_active = is_brightness_calibration_active()
+        bri = _state["bri_all"] if (cal_active or not _state["has_ext"]) else _state["bri_ext"]
         _tray_icon.icon = make_tray_image(bri, _state["mqtt_connected"], _state["auto_brightness"], _state["lg32_sync"])
         ha_str = "Online" if _state["mqtt_connected"] else "OFFLINE"
         auto_str = "A:WL" if _state["auto_brightness"] else "A:WYL"
         sync_str = "S:WL" if _state["lg32_sync"] else "S:WYL"
+        if _state["has_laptop"] and _state["has_ext"] and cal_active:
+            bri_str = f"J:{bri}% (L:{_state['bri_laptop']}% Z:{_state['bri_ext']}%)"
+        else:
+            bri_str = f"Jasn:{bri}%"
         tip = (
-            f"WinLink ({ha_str} | {auto_str} {sync_str}) | Jasn:{bri}% Glos:{_state['volume']}% | "
+            f"WinLink ({ha_str} | {auto_str} {sync_str}) | {bri_str} Glos:{_state['volume']}% | "
             f"CPU:{_state['cpu']:.0f}% RAM:{_state['ram']:.0f}% GPU:{_state['gpu']:.0f}%"
         )
         _tray_icon.title = tip[:124]
@@ -1158,10 +1278,11 @@ def _start_tray_scroll_hook():
                                 nxt = max(0, min(100, cur + step))
                                 _scroll_pending["val"] = nxt
                                 _state["bri_all"] = nxt
+                                lap_v, ext_v = map_brightness(nxt)
                                 if _state["has_ext"]:
-                                    _state["bri_ext"] = nxt
+                                    _state["bri_ext"] = ext_v
                                 if _state["has_laptop"]:
-                                    _state["bri_laptop"] = nxt
+                                    _state["bri_laptop"] = lap_v
                             _scroll_event.set()
                             threading.Thread(target=update_tray_icon, daemon=True).start()
                             return 1  # Consume wheel event over tray icon
@@ -1341,8 +1462,9 @@ def _show_slider_popup_on_ui():
         now = time.monotonic()
         last_user_edit["ext"] = now
         last_user_edit["laptop"] = now
-        set_slider_ui(v_ext, l_ext, iv)
-        set_slider_ui(v_lap, l_lap, iv)
+        lap_v, ext_v = map_brightness(iv)
+        set_slider_ui(v_ext, l_ext, ext_v)
+        set_slider_ui(v_lap, l_lap, lap_v)
 
     def on_sub_live(_iv):
         last_user_edit["all"] = time.monotonic()
@@ -1399,9 +1521,10 @@ def _show_slider_popup_on_ui():
         last_user_edit["all"] = now
         last_user_edit["ext"] = now
         last_user_edit["laptop"] = now
+        lap_v, ext_v = map_brightness(val)
         set_slider_ui(v_all, l_all, val)
-        set_slider_ui(v_ext, l_ext, val)
-        set_slider_ui(v_lap, l_lap, val)
+        set_slider_ui(v_ext, l_ext, ext_v)
+        set_slider_ui(v_lap, l_lap, lap_v)
         threading.Thread(target=set_brightness_target, args=("all", val), daemon=True).start()
 
     for p in (20, 50, 80, 100):
@@ -1474,6 +1597,7 @@ def _show_settings_window_on_ui():
             _settings_root = None
 
     cfg = load_config()
+    cal = get_brightness_calibration(cfg)
     win = tk.Toplevel(_tk_root)
     _settings_root = win
     win.title("WinLink — Ustawienia")
@@ -1481,66 +1605,96 @@ def _show_settings_window_on_ui():
     win.attributes("-topmost", True)
     win.resizable(True, True)
 
-    tk.Label(win, text="⚙ Ustawienia WinLink", fg="#ffffff", bg="#181c24", font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=16, pady=(12, 6))
+    style = ttk.Style(win)
+    style.theme_use("clam")
+    style.configure("WL.TNotebook", background="#181c24", borderwidth=0)
+    style.configure("WL.TNotebook.Tab", background="#232a36", foreground="#b0bac9", padding=[12, 6], font=("Segoe UI", 9, "bold"))
+    style.map("WL.TNotebook.Tab", background=[("selected", "#2f3b52")], foreground=[("selected", "#ffffff")])
+    style.configure("TScale", background="#181c24", troughcolor="#2c3340", sliderthickness=14)
+    style.configure("WL.TCheckbutton", background="#181c24", foreground="#e6edf3", font=("Segoe UI", 9), indicatorsize=14)
+    style.map(
+        "WL.TCheckbutton",
+        background=[("active", "#181c24")],
+        foreground=[("active", "#ffffff")],
+        indicatorcolor=[("selected", "#4caf50"), ("!selected", "#263042")],
+    )
+    style.configure("WLSmall.TCheckbutton", background="#181c24", foreground="#d0d7e2", font=("Segoe UI", 8), indicatorsize=13)
+    style.map(
+        "WLSmall.TCheckbutton",
+        background=[("active", "#181c24")],
+        foreground=[("active", "#ffffff")],
+        indicatorcolor=[("selected", "#4caf50"), ("!selected", "#263042")],
+    )
 
-    def add_field(label, value, show=None):
-        f = tk.Frame(win, bg="#181c24")
-        f.pack(fill="x", padx=16, pady=2)
-        tk.Label(f, text=label, fg="#b0bac9", bg="#181c24", font=("Segoe UI", 9)).pack(anchor="w")
+    tk.Label(win, text="⚙ Ustawienia WinLink", fg="#ffffff", bg="#181c24", font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=16, pady=(10, 4))
+
+    brow = tk.Frame(win, bg="#181c24")
+    brow.pack(side="bottom", fill="x", padx=14, pady=(4, 12))
+    status_lbl = tk.Label(win, text="", fg="#ef5350", bg="#181c24", font=("Segoe UI", 8))
+    status_lbl.pack(side="bottom", anchor="w", padx=16)
+
+    nb = ttk.Notebook(win, style="WL.TNotebook")
+    nb.pack(fill="both", expand=True, padx=14, pady=(2, 4))
+
+    tab_gen = tk.Frame(nb, bg="#181c24")
+    tab_bri = tk.Frame(nb, bg="#181c24")
+    nb.add(tab_gen, text="Ogólne i MQTT")
+    nb.add(tab_bri, text="Jasność monitorów")
+
+    # ---------------- TAB 1: Ogólne i MQTT (compact 2-col layout) ----------------
+    form = tk.Frame(tab_gen, bg="#181c24")
+    form.pack(fill="x", padx=10, pady=(6, 2))
+    form.columnconfigure(0, weight=3)
+    form.columnconfigure(1, weight=2)
+
+    def add_grid_field(row, col, label, value, show=None):
+        f = tk.Frame(form, bg="#181c24")
+        f.grid(row=row, column=col, sticky="ew", padx=(0 if col == 0 else 8, 0), pady=2)
+        tk.Label(f, text=label, fg="#b0bac9", bg="#181c24", font=("Segoe UI", 8)).pack(anchor="w")
         var = tk.StringVar(master=win, value=str(value))
         ent = tk.Entry(
             f, textvariable=var, bg="#232a36", fg="#ffffff", insertbackground="#ffffff",
-            relief="flat", font=("Segoe UI", 10), show=show or "",
+            relief="flat", font=("Segoe UI", 9), show=show or "",
         )
         ent.pack(fill="x", ipady=3, pady=(1, 0))
         return var, ent
 
-    v_host, _ = add_field("Broker MQTT (IP / host)", cfg.get("host", "192.168.1.70"))
-    v_port, _ = add_field("Port MQTT", cfg.get("port", 1883))
-    v_user, _ = add_field("Użytkownik MQTT", cfg.get("user", ""))
-    v_pass, e_pass = add_field("Hasło MQTT", cfg.get("password", ""), show="•")
+    v_host, _ = add_grid_field(0, 0, "Broker MQTT (IP / host)", cfg.get("host", "192.168.1.70"))
+    v_port, _ = add_grid_field(0, 1, "Port MQTT", cfg.get("port", 1883))
+    v_user, _ = add_grid_field(1, 0, "Użytkownik MQTT", cfg.get("user", ""))
+    v_pass, e_pass = add_grid_field(1, 1, "Hasło MQTT", cfg.get("password", ""), show="•")
+    v_name, _ = add_grid_field(2, 0, "Nazwa urządzenia w HA", cfg.get("device_name", HOSTNAME))
+    v_poll, _ = add_grid_field(2, 1, "Interwał (sekundy)", cfg.get("poll_interval", 4))
 
     show_pw = tk.BooleanVar(master=win, value=False)
-    tk.Checkbutton(
-        win, text="Pokaż hasło", variable=show_pw, bg="#181c24", fg="#b0bac9",
-        selectcolor="#232a36", activebackground="#181c24", activeforeground="#ffffff",
-        font=("Segoe UI", 8), command=lambda: e_pass.config(show="" if show_pw.get() else "•"),
-    ).pack(anchor="w", padx=14, pady=(0, 2))
-
-    v_name, _ = add_field("Nazwa urządzenia w Home Assistant", cfg.get("device_name", HOSTNAME))
-    v_poll, _ = add_field("Interwał odświeżania (sekundy)", cfg.get("poll_interval", 4))
+    ttk.Checkbutton(
+        tab_gen, text="Pokaż hasło MQTT", variable=show_pw, style="WLSmall.TCheckbutton",
+        command=lambda: e_pass.config(show="" if show_pw.get() else "•"),
+    ).pack(anchor="w", padx=10, pady=(2, 4))
 
     v_auto = tk.BooleanVar(master=win, value=get_autostart_enabled())
-    tk.Checkbutton(
-        win, text="Uruchamiaj automatycznie przy starcie Windows", variable=v_auto,
-        bg="#181c24", fg="#d0d7e2", selectcolor="#232a36",
-        activebackground="#181c24", activeforeground="#ffffff", font=("Segoe UI", 9),
-    ).pack(anchor="w", padx=14, pady=(6, 2))
+    ttk.Checkbutton(
+        tab_gen, text="Uruchamiaj automatycznie przy starcie Windows", variable=v_auto, style="WL.TCheckbutton",
+    ).pack(anchor="w", padx=10, pady=2)
 
     v_ka = tk.BooleanVar(master=win, value=bool(cfg.get("audio_keepalive", True)))
-    tk.Checkbutton(
-        win, text="Audio Keep-Alive (brak opóźnienia dźwięku po pauzie)", variable=v_ka,
-        bg="#181c24", fg="#d0d7e2", selectcolor="#232a36",
-        activebackground="#181c24", activeforeground="#ffffff", font=("Segoe UI", 9),
-    ).pack(anchor="w", padx=14, pady=(0, 2))
+    ttk.Checkbutton(
+        tab_gen, text="Audio Keep-Alive (brak opóźnienia dźwięku po pauzie)", variable=v_ka, style="WL.TCheckbutton",
+    ).pack(anchor="w", padx=10, pady=2)
 
     v_rem = tk.BooleanVar(master=win, value=bool(cfg.get("remote_input", True)))
-    tk.Checkbutton(
-        win, text="Zdalny Touchpad i Klawiatura (serwer WWW :8765)", variable=v_rem,
-        bg="#181c24", fg="#d0d7e2", selectcolor="#232a36",
-        activebackground="#181c24", activeforeground="#ffffff", font=("Segoe UI", 9),
-    ).pack(anchor="w", padx=14, pady=(0, 2))
+    ttk.Checkbutton(
+        tab_gen, text="Zdalny Touchpad i Klawiatura (serwer WWW :8765)", variable=v_rem, style="WL.TCheckbutton",
+    ).pack(anchor="w", padx=10, pady=2)
 
     v_lhm = tk.BooleanVar(master=win, value=bool(cfg.get("lhm_enabled", True)))
-    tk.Checkbutton(
-        win, text="Odczyt czujników sprzętowych (LibreHardwareMonitor :8085)", variable=v_lhm,
-        bg="#181c24", fg="#d0d7e2", selectcolor="#232a36",
-        activebackground="#181c24", activeforeground="#ffffff", font=("Segoe UI", 9),
-    ).pack(anchor="w", padx=14, pady=(0, 4))
+    ttk.Checkbutton(
+        tab_gen, text="Odczyt czujników sprzętowych (LibreHardwareMonitor :8085)", variable=v_lhm, style="WL.TCheckbutton",
+    ).pack(anchor="w", padx=10, pady=(2, 4))
 
-    tk.Label(win, text="Wysyłane parametry do Home Assistant:", fg="#b0bac9", bg="#181c24", font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=16, pady=(4, 2))
-    pgrid = tk.Frame(win, bg="#181c24")
-    pgrid.pack(fill="x", padx=14, pady=(0, 4))
+    tk.Label(tab_gen, text="Wysyłane parametry do Home Assistant:", fg="#b0bac9", bg="#181c24", font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=10, pady=(4, 2))
+    pgrid = tk.Frame(tab_gen, bg="#181c24")
+    pgrid.pack(fill="x", padx=10, pady=(0, 6))
     v_s_temps = tk.BooleanVar(master=win, value=bool(cfg.get("send_temps", True)))
     v_s_power = tk.BooleanVar(master=win, value=bool(cfg.get("send_power", True)))
     v_s_net = tk.BooleanVar(master=win, value=bool(cfg.get("send_network", True)))
@@ -1553,14 +1707,177 @@ def _show_settings_window_on_ui():
         ("Dysk C (%)", v_s_disk),
         ("Aktywne okno", v_s_win),
     ]):
-        tk.Checkbutton(
-            pgrid, text=lbl, variable=var, bg="#181c24", fg="#d0d7e2",
-            selectcolor="#232a36", activebackground="#181c24", activeforeground="#ffffff",
-            font=("Segoe UI", 8),
-        ).grid(row=idx_cb // 2, column=idx_cb % 2, sticky="w", padx=4)
+        ttk.Checkbutton(
+            pgrid, text=lbl, variable=var, style="WLSmall.TCheckbutton",
+        ).grid(row=idx_cb // 2, column=idx_cb % 2, sticky="w", padx=(0, 14), pady=2)
 
-    status_lbl = tk.Label(win, text="", fg="#ef5350", bg="#181c24", font=("Segoe UI", 8))
-    status_lbl.pack(anchor="w", padx=16)
+    # ---------------- TAB 2: Jasność monitorów (2-monitor calibration) ----------------
+    tk.Label(
+        tab_bri,
+        text="Dopasowanie jasności 2 ekranów dla wspólnego suwaka (Wszystkie / HA / Auto):\n"
+             "Zewnętrzny = clamp(Wejście × Mnożnik + Offset, Min, Max)\n"
+             "Laptop = clamp(Wejście, Min, Max)",
+        fg="#9fb0c7", bg="#181c24", font=("Segoe UI", 8), justify="left",
+    ).pack(anchor="w", padx=10, pady=(8, 6))
+
+    v_ext_off = tk.StringVar(master=win, value=str(cal["ext_offset"]))
+    v_ext_mul = tk.StringVar(master=win, value=f"{cal['ext_multiplier']:.2f}")
+    v_ext_min = tk.StringVar(master=win, value=str(cal["ext_min"]))
+    v_ext_max = tk.StringVar(master=win, value=str(cal["ext_max"]))
+    v_lap_min = tk.StringVar(master=win, value=str(cal["laptop_min"]))
+    v_lap_max = tk.StringVar(master=win, value=str(cal["laptop_max"]))
+
+    def make_spin(parent, var, from_, to_, inc=1, fmt=None, width=8):
+        kw = dict(
+            from_=from_, to=to_, increment=inc, textvariable=var, width=width,
+            bg="#232a36", fg="#ffffff", buttonbackground="#2f3b52",
+            insertbackground="#ffffff", relief="flat", font=("Segoe UI", 10),
+        )
+        if fmt:
+            kw["format"] = fmt
+        return tk.Spinbox(parent, **kw)
+
+    # External monitor box
+    ext_box = tk.Frame(tab_bri, bg="#212733", highlightthickness=1, highlightbackground="#2f3848")
+    ext_box.pack(fill="x", padx=10, pady=(2, 6))
+    ext_title = f"Monitor zewnętrzny ({_state['ext_name']})"
+    tk.Label(ext_box, text=ext_title, fg="#ffb74d", bg="#212733", font=("Segoe UI", 9, "bold")).grid(
+        row=0, column=0, columnspan=4, sticky="w", padx=10, pady=(6, 4)
+    )
+    tk.Label(ext_box, text="Offset (%):", fg="#d0d7e2", bg="#212733", font=("Segoe UI", 9)).grid(row=1, column=0, sticky="w", padx=(10, 4), pady=4)
+    make_spin(ext_box, v_ext_off, -100, 100, 1).grid(row=1, column=1, sticky="w", padx=(0, 12), pady=4)
+    tk.Label(ext_box, text="Mnożnik:", fg="#d0d7e2", bg="#212733", font=("Segoe UI", 9)).grid(row=1, column=2, sticky="w", padx=(4, 4), pady=4)
+    make_spin(ext_box, v_ext_mul, 0.1, 3.0, 0.05, fmt="%.2f").grid(row=1, column=3, sticky="w", padx=(0, 10), pady=4)
+
+    tk.Label(ext_box, text="Min (%):", fg="#d0d7e2", bg="#212733", font=("Segoe UI", 9)).grid(row=2, column=0, sticky="w", padx=(10, 4), pady=(2, 8))
+    make_spin(ext_box, v_ext_min, 0, 100, 1).grid(row=2, column=1, sticky="w", padx=(0, 12), pady=(2, 8))
+    tk.Label(ext_box, text="Max (%):", fg="#d0d7e2", bg="#212733", font=("Segoe UI", 9)).grid(row=2, column=2, sticky="w", padx=(4, 4), pady=(2, 8))
+    make_spin(ext_box, v_ext_max, 0, 100, 1).grid(row=2, column=3, sticky="w", padx=(0, 10), pady=(2, 8))
+
+    # Laptop screen box
+    lap_box = tk.Frame(tab_bri, bg="#212733", highlightthickness=1, highlightbackground="#2f3848")
+    lap_box.pack(fill="x", padx=10, pady=(0, 6))
+    tk.Label(lap_box, text="Ekran Laptopa (WMI)", fg="#ffd54f", bg="#212733", font=("Segoe UI", 9, "bold")).grid(
+        row=0, column=0, columnspan=4, sticky="w", padx=10, pady=(6, 4)
+    )
+    tk.Label(lap_box, text="Min (%):", fg="#d0d7e2", bg="#212733", font=("Segoe UI", 9)).grid(row=1, column=0, sticky="w", padx=(10, 4), pady=(2, 8))
+    make_spin(lap_box, v_lap_min, 0, 100, 1).grid(row=1, column=1, sticky="w", padx=(0, 12), pady=(2, 8))
+    tk.Label(lap_box, text="Max (%):", fg="#d0d7e2", bg="#212733", font=("Segoe UI", 9)).grid(row=1, column=2, sticky="w", padx=(4, 4), pady=(2, 8))
+    make_spin(lap_box, v_lap_max, 0, 100, 1).grid(row=1, column=3, sticky="w", padx=(0, 10), pady=(2, 8))
+
+    # Live preview table
+    prev_box = tk.Frame(tab_bri, bg="#1d232e", highlightthickness=1, highlightbackground="#2c3647")
+    prev_box.pack(fill="x", padx=10, pady=(0, 6))
+    tk.Label(prev_box, text="Podgląd przeliczenia (Wejście → Laptop / Zewnętrzny):", fg="#90caf9", bg="#1d232e", font=("Segoe UI", 8, "bold")).pack(anchor="w", padx=8, pady=(5, 2))
+    prev_var = tk.StringVar(master=win, value="")
+    tk.Label(prev_box, textvariable=prev_var, fg="#e6edf3", bg="#1d232e", font=("Consolas", 9), justify="left").pack(anchor="w", padx=8, pady=(0, 6))
+
+    # Live test slider
+    test_frame = tk.Frame(tab_bri, bg="#181c24")
+    test_frame.pack(fill="x", padx=10, pady=(2, 6))
+    test_hdr = tk.Frame(test_frame, bg="#181c24")
+    test_hdr.pack(fill="x")
+    tk.Label(test_hdr, text="Test na żywo (Wszystkie):", fg="#d0d7e2", bg="#181c24", font=("Segoe UI", 9)).pack(side="left")
+    test_lbl = tk.StringVar(master=win, value=f"{_state['bri_all']}%")
+    tk.Label(test_hdr, textvariable=test_lbl, fg="#ffc107", bg="#181c24", font=("Segoe UI", 9, "bold")).pack(side="right")
+    test_var = tk.DoubleVar(master=win, value=float(_state["bri_all"]))
+    test_timer = {"id": None}
+
+    def parse_cal_fields():
+        ext_off = int(round(float(v_ext_off.get().strip().replace(",", ".") or "0")))
+        ext_mul = float(v_ext_mul.get().strip().replace(",", ".") or "1.0")
+        ext_min = int(round(float(v_ext_min.get().strip().replace(",", ".") or "0")))
+        ext_max = int(round(float(v_ext_max.get().strip().replace(",", ".") or "100")))
+        lap_min = int(round(float(v_lap_min.get().strip().replace(",", ".") or "0")))
+        lap_max = int(round(float(v_lap_max.get().strip().replace(",", ".") or "100")))
+        if not (-100 <= ext_off <= 100):
+            raise ValueError("Offset musi być w zakresie -100..100")
+        if not (0.1 <= ext_mul <= 3.0):
+            raise ValueError("Mnożnik musi być w zakresie 0.10..3.00")
+        if not (0 <= ext_min <= 100 and 0 <= ext_max <= 100 and ext_min <= ext_max):
+            raise ValueError("Min/Max zewnętrznego: 0..100 (Min ≤ Max)")
+        if not (0 <= lap_min <= 100 and 0 <= lap_max <= 100 and lap_min <= lap_max):
+            raise ValueError("Min/Max laptopa: 0..100 (Min ≤ Max)")
+        return {
+            "ext_offset": ext_off,
+            "ext_multiplier": round(ext_mul, 3),
+            "ext_min": ext_min,
+            "ext_max": ext_max,
+            "laptop_min": lap_min,
+            "laptop_max": lap_max,
+        }
+
+    def update_preview(*_args):
+        try:
+            c = parse_cal_fields()
+            lines = []
+            for sample in (0, 25, 50, 75, 100):
+                lv, ev = map_brightness(sample, c)
+                lines.append(f"  {sample:3d}%  →  Laptop: {lv:3d}%   |   Zew.: {ev:3d}%")
+            prev_var.set("\n".join(lines))
+            cur_m = int(round(test_var.get()))
+            lv, ev = map_brightness(cur_m, c)
+            test_lbl.set(f"{cur_m}%  (L:{lv}% / Z:{ev}%)")
+        except Exception:
+            prev_var.set("  Wpisz poprawne wartości liczbowe...")
+
+    for sv in (v_ext_off, v_ext_mul, v_ext_min, v_ext_max, v_lap_min, v_lap_max):
+        sv.trace_add("write", update_preview)
+    update_preview()
+
+    def apply_brightness_now(master_val=None):
+        try:
+            parsed = parse_cal_fields()
+        except ValueError as ex:
+            status_lbl.config(text=str(ex), fg="#ef5350")
+            return
+        clean = save_brightness_calibration(parsed)
+        v_ext_off.set(str(clean["ext_offset"]))
+        v_ext_mul.set(f"{clean['ext_multiplier']:.2f}")
+        v_ext_min.set(str(clean["ext_min"]))
+        v_ext_max.set(str(clean["ext_max"]))
+        v_lap_min.set(str(clean["laptop_min"]))
+        v_lap_max.set(str(clean["laptop_max"]))
+        tgt = _state["bri_all"] if master_val is None else int(round(master_val))
+        lv, ev = map_brightness(tgt, clean)
+        status_lbl.config(text=f"Zastosowano kalibrację (Wejście {tgt}% → Laptop {lv}%, Zew. {ev}%)", fg="#66bb6a")
+        threading.Thread(target=set_brightness_target, args=("all", tgt, True), daemon=True).start()
+
+    def on_test_slide(v):
+        iv = int(round(float(v)))
+        try:
+            c = parse_cal_fields()
+            lv, ev = map_brightness(iv, c)
+            test_lbl.set(f"{iv}%  (L:{lv}% / Z:{ev}%)")
+        except Exception:
+            test_lbl.set(f"{iv}%")
+        if test_timer["id"] is not None:
+            win.after_cancel(test_timer["id"])
+        test_timer["id"] = win.after(120, lambda val=iv: apply_brightness_now(val))
+
+    ttk.Scale(test_frame, from_=0, to=100, variable=test_var, command=on_test_slide).pack(fill="x", pady=(2, 0))
+
+    def reset_calibration():
+        v_ext_off.set("0")
+        v_ext_mul.set("1.00")
+        v_ext_min.set("0")
+        v_ext_max.set("100")
+        v_lap_min.set("0")
+        v_lap_max.set("100")
+        apply_brightness_now()
+
+    bri_btns = tk.Frame(tab_bri, bg="#181c24")
+    bri_btns.pack(fill="x", padx=10, pady=(2, 8))
+    tk.Button(
+        bri_btns, text="Zapisz i zastosuj (bez restartu)", bg="#1565c0", fg="#ffffff",
+        activebackground="#1976d2", activeforeground="#ffffff", relief="flat",
+        font=("Segoe UI", 9, "bold"), command=apply_brightness_now,
+    ).pack(side="left", expand=True, fill="x", padx=(0, 4), ipady=4)
+    tk.Button(
+        bri_btns, text="Resetuj (1:1)", bg="#374151", fg="#ffffff",
+        activebackground="#4b5563", activeforeground="#ffffff", relief="flat",
+        font=("Segoe UI", 9, "bold"), command=reset_calibration,
+    ).pack(side="right", padx=(4, 0), ipadx=10, ipady=4)
 
     def on_close():
         global _settings_root
@@ -1576,11 +1893,18 @@ def _show_settings_window_on_ui():
             port = int(v_port.get().strip() or "1883")
             poll = max(1, min(60, int(v_poll.get().strip() or "4")))
         except ValueError:
-            status_lbl.config(text="Port i interwał muszą być liczbami!")
+            status_lbl.config(text="Port i interwał muszą być liczbami!", fg="#ef5350")
+            return
+        try:
+            parsed_cal = parse_cal_fields()
+        except ValueError as ex:
+            status_lbl.config(text=str(ex), fg="#ef5350")
+            nb.select(tab_bri)
             return
         host = v_host.get().strip()
         if not host:
-            status_lbl.config(text="Podaj adres brokera MQTT!")
+            status_lbl.config(text="Podaj adres brokera MQTT!", fg="#ef5350")
+            nb.select(tab_gen)
             return
         new_cfg = {
             "host": host,
@@ -1590,6 +1914,7 @@ def _show_settings_window_on_ui():
             "device_name": v_name.get().strip() or socket.gethostname(),
             "poll_interval": poll,
             "audio_keepalive": bool(v_ka.get()),
+            "auto_brightness": bool(cfg.get("auto_brightness", False)),
             "remote_input": bool(v_rem.get()),
             "remote_port": int(cfg.get("remote_port", 8765)),
             "lhm_enabled": bool(v_lhm.get()),
@@ -1598,14 +1923,18 @@ def _show_settings_window_on_ui():
             "send_network": bool(v_s_net.get()),
             "send_disk": bool(v_s_disk.get()),
             "send_window": bool(v_s_win.get()),
+            "bri_ext_offset": parsed_cal["ext_offset"],
+            "bri_ext_multiplier": parsed_cal["ext_multiplier"],
+            "bri_ext_min": parsed_cal["ext_min"],
+            "bri_ext_max": parsed_cal["ext_max"],
+            "bri_laptop_min": parsed_cal["laptop_min"],
+            "bri_laptop_max": parsed_cal["laptop_max"],
         }
         CONFIG_PATH.write_text(json.dumps(new_cfg, indent=2, ensure_ascii=False), encoding="utf-8")
         set_autostart_enabled(v_auto.get())
         on_close()
         threading.Thread(target=restart_self, daemon=True).start()
 
-    brow = tk.Frame(win, bg="#181c24")
-    brow.pack(fill="x", padx=16, pady=(6, 12))
     tk.Button(
         brow, text="Zapisz i uruchom ponownie", bg="#2e7d32", fg="#ffffff",
         activebackground="#388e3c", activeforeground="#ffffff", relief="flat",
@@ -1620,11 +1949,11 @@ def _show_settings_window_on_ui():
     win.protocol("WM_DELETE_WINDOW", on_close)
     win.bind("<Escape>", lambda e: on_close())
     win.update_idletasks()
-    w = max(400, win.winfo_reqwidth() + 20)
-    h = win.winfo_reqheight() + 16
     sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+    w = max(440, min(win.winfo_reqwidth() + 20, sw - 40))
+    h = min(win.winfo_reqheight() + 14, sh - 80)
     win.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
-    win.minsize(w, h)
+    win.minsize(420, min(h, 460))
     win.after(50, win.focus_force)
 
 
@@ -1914,7 +2243,8 @@ def mqtt_worker(cfg: dict):
                 client.publish(f"{PREFIX}/charging", "ON" if bat.power_plugged else "OFF", retain=True)
 
             if loop_count % 12 == 0:
-                if _state["auto_brightness"]:
+                # Built-in circadian fallback ONLY when disconnected from Home Assistant!
+                if _state["auto_brightness"] and not _state["mqtt_connected"]:
                     tgt = compute_circadian_brightness()
                     if abs(_state["bri_all"] - tgt) >= 2:
                         set_brightness_target("all", tgt, from_auto=True)
@@ -1986,7 +2316,7 @@ def main():
             lambda i, it: threading.Thread(target=toggle_lg32_sync, daemon=True).start(),
             checked=lambda item: _state["lg32_sync"],
         ),
-        pystray.MenuItem("⚙ Ustawienia (MQTT / Autostart)...", lambda i, it: open_settings_window()),
+        pystray.MenuItem("⚙ Ustawienia (MQTT / Monitory)...", lambda i, it: open_settings_window()),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("⏯ Play / Pauza", lambda i, it: threading.Thread(target=send_media_key, args=(VK_MEDIA_PLAY_PAUSE,), daemon=True).start()),
         pystray.MenuItem("⏭ Następny utwór", lambda i, it: threading.Thread(target=send_media_key, args=(VK_MEDIA_NEXT_TRACK,), daemon=True).start()),
