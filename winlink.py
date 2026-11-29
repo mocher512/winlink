@@ -808,7 +808,7 @@ def _find_monitor_indices():
         meth_name = getattr(meth, "__name__", str(meth)).lower()
         entry = {
             "index": m.get("index", 0),
-            "method": meth,
+            "method": meth_name,
             "name": (m.get("name") or "Monitor")[:24],
         }
         if "wmi" in meth_name:
