@@ -3,14 +3,15 @@
 Lekka aplikacja w zasobniku systemowym (System Tray), zastępująca **HASS.Agent** oraz **ClickMonitorDDC**:
 
 - **Dynamiczna ikona w zasobniku** pokazująca aktualną jasność ekranu (`0–100`) oraz znaczniki statusu:
-  - **`A`** (prawy górny róg) — włączona Auto-jasność,
-  - **`S`** (lewy górny róg) — włączona synchronizacja podświetlenia/monitora,
-  - czerwona kropka (prawy dolny róg) — brak połączenia z MQTT.
+  - **zielona kropka** (prawy górny róg) — włączona Auto-jasność,
+  - **ikona żarówki** (lewy górny róg) — zapalona złota = aktywna synchronizacja podświetlenia Ambient, zgaszona szara = wyłączona,
+  - **czerwona kropka** (prawy dolny róg) — brak połączenia z MQTT.
 - **Scroll kółkiem myszy nad ikoną w zasobniku** płynnie zmienia jasność wszystkich monitorów co 5% (DPI-aware dla monitorów 4K).
-- **Podwójny klik na ikonę** przełącza Auto-jasność; **lewy klik** otwiera ciemny panel sterowania:
-  - Zużycie na żywo: **CPU · RAM · GPU** (AMD, Intel, NVIDIA).
-  - Zsynchronizowane suwaki jasności (**Wszystkie ekrany**, **Monitor zewnętrzny DDC/CI**, **Ekran laptopa WMI**) oraz **Głośności Windows**.
-  - Szybkie progi jasności (`20% / 50% / 80% / 100%`), przyciski multimedialne (**Poprzedni / Play-Pauza / Następny**) oraz **Wycisz / Wygaś / Blokuj / Uśpij**.
+- **Podwójny klik na ikonę** przełącza Auto-jasność (bez otwierania okna); **lewy klik** otwiera bezramkowy panel w stylu Apple Control Center zakotwiczony nad paskiem zadań:
+  - Kafelki szybkich przełączników **Auto · WŁ/WYŁ** oraz **Ambient · WŁ/WYŁ**.
+  - Płynne suwaki pigułkowe (**Wszystkie**, **Monitor zewnętrzny DDC/CI**, **Ekran laptopa WMI**) oraz **Głośności Windows**.
+  - **Kalibracja 2 monitorów (`⚙ Ustawienia → Jasność monitorów`)**: niezależne limity **Min/Max Auto (system/HA)** (zsynchronizowane dwukierunkowo z Home Assistant), **offset**, **mnożnik (skala)** oraz **Min/Max osobno dla każdego ekranu** z podglądem i testem na żywo.
+  - Szybkie progi jasności (`20% / 50% / 80% / 100%`), przyciski multimedialne (**Poprzedni / Play-Pauza / Następny / Wycisz**), telemetria **CPU · RAM · GPU** oraz **Wygaś / Blokuj / Uśpij**.
 - **Pełna telemetria przez MQTT Auto-Discovery** (każda grupa może być włączana/wyłączana w **⚙ Ustawienia** — wyłączone sensory znikają z Home Assistant):
   - CPU %, **częstotliwość CPU (`MHz`)**, RAM %, GPU %, Bateria % / ładowanie / moc baterii (`W`), bieżący ruch sieciowy **Download / Upload (`Mbps`)**, aktywne okno, status odtwarzania audio, czas pracy.
   - **Opcjonalna integracja z LibreHardwareMonitor** (`http://127.0.0.1:8085/data.json`): temperatury **CPU / GPU / Dysku**, obroty wentylatora (**RPM**) oraz **moc pakietu CPU (`W`)** nawet przy 100% na zasilaczu.

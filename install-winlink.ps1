@@ -1,4 +1,4 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 
 Write-Host "==============================================" -ForegroundColor Cyan
 Write-Host "  WinLink Installer (HA MQTT + Tray Sliders)  " -ForegroundColor Cyan
@@ -80,7 +80,7 @@ Write-Host "[3/6] Instalacja zależności (paho-mqtt, pycaw, DDC/CI, pystray, Pi
 
 # 4. MQTT configuration
 $cfgPath = Join-Path $installDir "config.json"
-$defaultHost = "192.168.1.70"
+$defaultHost = "homeassistant.local"
 $defaultPort = "1883"
 $defaultUser = "mqtt"
 

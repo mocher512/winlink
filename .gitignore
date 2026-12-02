@@ -1,5 +1,23 @@
+# Local runtime & secrets (never publish)
 config.json
-winlink.log
+*.log
+.open_popup
+*.bak
+*.bak*
+*.env
+.env*
+
+# Python virtualenvs & bytecode
 .venv/
+venv/
 __pycache__/
-*.pyc
+*.py[cod]
+*.pyo
+*.pyd
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

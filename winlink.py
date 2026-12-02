@@ -64,7 +64,7 @@ log = logging.getLogger("winlink")
 
 def load_config() -> dict:
     defaults = {
-        "host": "192.168.1.70",
+        "host": "homeassistant.local",
         "port": 1883,
         "user": "",
         "password": "",
@@ -86,6 +86,8 @@ def load_config() -> dict:
         "bri_ext_max": 100,
         "bri_laptop_min": 0,
         "bri_laptop_max": 100,
+        "bri_sys_min": 0,
+        "bri_sys_max": 100,
     }
     try:
         if CONFIG_PATH.exists():
@@ -110,7 +112,7 @@ DEVICE_INFO = {
     "name": DEV_NAME,
     "manufacturer": "WinLink",
     "model": f"Windows MQTT + Tray Agent ({HOSTNAME})",
-    "sw_version": "2.4.0",
+    "sw_version": "2.6.0",
 }
 
 STARTUP_LNK = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "WinLink.lnk"
@@ -826,19 +828,47 @@ def _find_monitor_indices():
     return laptop_mon, ext_mons, ext_name, infos
 
 
-def _read_mon_bri(mon: dict):
+_vcp_backoff_until: dict[str, float] = {}
+_last_bri_poll_ts = 0.0
+
+
+def _mon_key(mon: dict) -> str:
+    return f"{mon.get('method')}:{mon.get('index')}:{mon.get('name')}"
+
+
+def _read_mon_bri(mon: dict, allow_backoff: bool = True):
+    is_vcp = "vcp" in str(mon.get("method", "")).lower()
+    mkey = _mon_key(mon)
+    if is_vcp and allow_backoff and time.monotonic() < _vcp_backoff_until.get(mkey, 0.0):
+        return None
     try:
-        v = sbc.get_brightness(display=mon["index"], method=mon["method"])
-        return int(v[0] if isinstance(v, list) else v)
+        if is_vcp:
+            v = sbc.windows.VCP.get_brightness(display=mon["index"], max_tries=4)
+        else:
+            v = sbc.get_brightness(display=mon["index"], method=mon["method"])
+        val = int(v[0] if isinstance(v, list) else v)
+        if is_vcp:
+            _vcp_backoff_until.pop(mkey, None)
+        return val
     except Exception:
+        if is_vcp:
+            _vcp_backoff_until[mkey] = time.monotonic() + 60.0
         return None
 
 
 def _set_mon_bri(mon: dict, pct: int) -> bool:
+    is_vcp = "vcp" in str(mon.get("method", "")).lower()
+    mkey = _mon_key(mon)
     try:
-        sbc.set_brightness(pct, display=mon["index"], method=mon["method"])
+        if is_vcp:
+            sbc.windows.VCP.set_brightness(pct, display=mon["index"], max_tries=4)
+            _vcp_backoff_until.pop(mkey, None)
+        else:
+            sbc.set_brightness(pct, display=mon["index"], method=mon["method"])
         return True
     except Exception as ex:
+        if is_vcp:
+            _vcp_backoff_until[mkey] = time.monotonic() + 30.0
         log.warning("Set brightness failed for %s (%s): %s", mon.get("name"), mon.get("method"), ex)
         return False
 
@@ -874,6 +904,16 @@ def get_brightness_calibration(cfg: dict | None = None) -> dict:
         lap_max = 100
     if lap_min > lap_max:
         lap_min, lap_max = lap_max, lap_min
+    try:
+        sys_min = max(0, min(100, int(round(float(c.get("bri_sys_min", 0))))))
+    except Exception:
+        sys_min = 0
+    try:
+        sys_max = max(0, min(100, int(round(float(c.get("bri_sys_max", 100))))))
+    except Exception:
+        sys_max = 100
+    if sys_min > sys_max:
+        sys_min, sys_max = sys_max, sys_min
     return {
         "ext_offset": ext_offset,
         "ext_multiplier": round(ext_mult, 3),
@@ -881,6 +921,8 @@ def get_brightness_calibration(cfg: dict | None = None) -> dict:
         "ext_max": ext_max,
         "laptop_min": lap_min,
         "laptop_max": lap_max,
+        "sys_min": sys_min,
+        "sys_max": sys_max,
     }
 
 
@@ -893,6 +935,8 @@ def is_brightness_calibration_active(cal: dict | None = None) -> bool:
         and c["ext_max"] == 100
         and c["laptop_min"] == 0
         and c["laptop_max"] == 100
+        and c["sys_min"] == 0
+        and c["sys_max"] == 100
     )
 
 
@@ -907,14 +951,17 @@ def map_brightness(master_pct: int, cal: dict | None = None) -> tuple[int, int]:
 
 
 def save_brightness_calibration(cal: dict) -> dict:
-    """Persist brightness calibration into config.json and update live in-memory _cfg."""
+    """Persist brightness calibration into config.json, update live _cfg and publish sys min/max to MQTT."""
+    cur = get_brightness_calibration()
     clean = get_brightness_calibration({
-        "bri_ext_offset": cal.get("ext_offset", 0),
-        "bri_ext_multiplier": cal.get("ext_multiplier", 1.0),
-        "bri_ext_min": cal.get("ext_min", 0),
-        "bri_ext_max": cal.get("ext_max", 100),
-        "bri_laptop_min": cal.get("laptop_min", 0),
-        "bri_laptop_max": cal.get("laptop_max", 100),
+        "bri_ext_offset": cal.get("ext_offset", cur["ext_offset"]),
+        "bri_ext_multiplier": cal.get("ext_multiplier", cur["ext_multiplier"]),
+        "bri_ext_min": cal.get("ext_min", cur["ext_min"]),
+        "bri_ext_max": cal.get("ext_max", cur["ext_max"]),
+        "bri_laptop_min": cal.get("laptop_min", cur["laptop_min"]),
+        "bri_laptop_max": cal.get("laptop_max", cur["laptop_max"]),
+        "bri_sys_min": cal.get("sys_min", cur["sys_min"]),
+        "bri_sys_max": cal.get("sys_max", cur["sys_max"]),
     })
     updates = {
         "bri_ext_offset": clean["ext_offset"],
@@ -923,6 +970,8 @@ def save_brightness_calibration(cal: dict) -> dict:
         "bri_ext_max": clean["ext_max"],
         "bri_laptop_min": clean["laptop_min"],
         "bri_laptop_max": clean["laptop_max"],
+        "bri_sys_min": clean["sys_min"],
+        "bri_sys_max": clean["sys_max"],
     }
     _cfg.update(updates)
     try:
@@ -931,6 +980,9 @@ def save_brightness_calibration(cal: dict) -> dict:
         CONFIG_PATH.write_text(json.dumps(disk_cfg, indent=2, ensure_ascii=False), encoding="utf-8")
     except Exception as ex:
         log.error("Save brightness calibration error: %s", ex)
+    if _mqtt_client and _state["mqtt_connected"]:
+        _mqtt_client.publish(f"{PREFIX}/bri_sys_min", str(clean["sys_min"]), retain=True)
+        _mqtt_client.publish(f"{PREFIX}/bri_sys_max", str(clean["sys_max"]), retain=True)
     log.info("Brightness calibration updated: %s", clean)
     return clean
 
@@ -1030,6 +1082,9 @@ def toggle_lg32_sync() -> None:
 
 def set_brightness_target(target: str, pct: int, from_auto: bool = False) -> None:
     pct = max(0, min(100, int(round(float(pct)))))
+    if from_auto and target == "all":
+        cal = get_brightness_calibration()
+        pct = max(cal["sys_min"], min(cal["sys_max"], pct))
     if not from_auto and _state["auto_brightness"]:
         # Manual brightness change pauses auto-brightness while PC stays online
         _state["auto_brightness"] = False
@@ -1094,43 +1149,52 @@ def make_tray_image(val: int, connected: bool, auto_on: bool = False, lg32_sync:
     size = 64
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    bg = (24, 32, 44, 255) if connected else (65, 24, 28, 255)
-    if auto_on:
-        ring = (76, 175, 80, 255) if connected else (41, 182, 246, 255)
+    bg = (22, 22, 24, 255) if connected else (52, 20, 22, 255)
+    if not connected:
+        ring = (255, 69, 58, 255)      # Apple Red
+    elif auto_on:
+        ring = (48, 209, 88, 255)      # Apple Green
     elif lg32_sync:
-        ring = (66, 165, 245, 255) if connected else (239, 83, 80, 255)
+        ring = (10, 132, 255, 255)     # Apple Blue
     else:
-        ring = (255, 193, 7, 255) if connected else (239, 83, 80, 255)
-    draw.rounded_rectangle([2, 2, size - 3, size - 3], radius=14, fill=bg, outline=ring, width=5)
+        ring = (255, 159, 10, 255)     # Apple Amber
+    draw.rounded_rectangle([2, 2, size - 3, size - 3], radius=16, fill=bg, outline=ring, width=4)
 
     text = str(max(0, min(100, int(val))))
-    font_size = 25 if len(text) == 3 else 33
+    font_size = 24 if len(text) == 3 else 32
     try:
         font = ImageFont.truetype("C:/Windows/Fonts/segoeuib.ttf", font_size)
-        badge_font = ImageFont.truetype("C:/Windows/Fonts/segoeuib.ttf", 17)
     except Exception:
         font = ImageFont.load_default()
-        badge_font = font
     bbox = draw.textbbox((0, 0), text, font=font)
     tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
     tx = (size - tw) // 2 - bbox[0]
-    ty = (size - th) // 2 - bbox[1] + (4 if (auto_on or lg32_sync) else -1)
-    draw.text((tx, ty), text, fill=(255, 255, 255, 255), font=font)
+    ty = (size - th) // 2 - bbox[1] + (6 if (auto_on or lg32_sync) else 0)
+    draw.text((tx, ty), text, fill=(245, 245, 247, 255), font=font)
 
-    # Top-left blue 'S' badge when LG32 Sync is active
+    # Top-left minimalist lightbulb icon for Ambient Sync (lit gold when ON, dim gray when OFF)
+    bulb_fill = (255, 214, 10, 255) if lg32_sync else (72, 72, 74, 255)
+    bulb_outline = (22, 22, 24, 255) if lg32_sync else (142, 142, 147, 255)
+    base_fill = (210, 210, 215, 255) if lg32_sync else (99, 99, 102, 255)
+    # Dark backing halo so bulb stands out cleanly over the border
+    draw.ellipse([0, 0, 24, 24], fill=(22, 22, 24, 240))
+    # Bulb glass dome
+    draw.ellipse([4, 2, 20, 17], fill=bulb_fill, outline=bulb_outline, width=2)
+    # Bulb neck & screw base
+    draw.rectangle([8, 16, 16, 20], fill=bulb_fill)
+    draw.rounded_rectangle([8, 19, 16, 24], radius=2, fill=base_fill)
     if lg32_sync:
-        draw.ellipse([0, 0, 23, 23], fill=(25, 118, 210, 255), outline=(255, 255, 255, 220), width=2)
-        draw.text((7, 1), "S", fill=(255, 255, 255, 255), font=badge_font)
+        # Subtle bright filament highlight when lit
+        draw.ellipse([9, 6, 15, 12], fill=(255, 248, 200, 255))
 
-    # Top-right green/cyan 'A' badge when Auto-Brightness is active
+    # Top-right Apple Green status dot when Auto-Brightness is active (crisp even at 16x16!)
     if auto_on:
-        badge_bg = (46, 125, 50, 255) if connected else (2, 136, 209, 255)
-        draw.ellipse([size - 24, 0, size - 1, 23], fill=badge_bg, outline=(255, 255, 255, 220), width=2)
-        draw.text((size - 18, 1), "A", fill=(255, 255, 255, 255), font=badge_font)
+        dot_c = (48, 209, 88, 255) if connected else (100, 210, 255, 255)
+        draw.ellipse([size - 24, 1, size - 2, 23], fill=dot_c, outline=(22, 22, 24, 255), width=3)
 
-    # Bottom-right red dot when Offline from Home Assistant
+    # Bottom-right Apple Red dot when Offline from Home Assistant
     if not connected:
-        draw.ellipse([size - 18, size - 18, size - 2, size - 2], fill=(239, 83, 80, 255), outline=(255, 255, 255, 220), width=2)
+        draw.ellipse([size - 20, size - 20, size - 2, size - 2], fill=(255, 69, 58, 255), outline=(22, 22, 24, 255), width=3)
 
     return img
 
@@ -1196,7 +1260,7 @@ def _patch_tray_hover_tracking(icon):
     orig_on_notify = icon._on_notify
     WM_LBUTTONUP = 0x0202
     WM_LBUTTONDBLCLK = 0x0203
-    click_state = {"last_up": 0.0, "timer": None}
+    click_state = {"last_up": 0.0, "timer": None, "ignore_next_up": False}
 
     def _wrapped_on_notify(wparam, lparam):
         if lparam == WM_MOUSEMOVE:
@@ -1211,9 +1275,13 @@ def _patch_tray_hover_tracking(icon):
                 click_state["timer"].cancel()
                 click_state["timer"] = None
             click_state["last_up"] = 0.0
+            click_state["ignore_next_up"] = True
             threading.Thread(target=toggle_auto_brightness, daemon=True).start()
             return 0
         if lparam == WM_LBUTTONUP:
+            if click_state["ignore_next_up"]:
+                click_state["ignore_next_up"] = False
+                return 0
             now = time.monotonic()
             if (now - click_state["last_up"]) < 0.35:
                 if click_state["timer"] is not None:
@@ -1223,7 +1291,7 @@ def _patch_tray_hover_tracking(icon):
                 threading.Thread(target=toggle_auto_brightness, daemon=True).start()
             else:
                 click_state["last_up"] = now
-                t = threading.Timer(0.28, open_slider_popup)
+                t = threading.Timer(0.32, open_slider_popup)
                 t.daemon = True
                 click_state["timer"] = t
                 t.start()
@@ -1361,8 +1429,143 @@ def open_settings_window():
 
 
 # ---------------------------------------------------------------------------
-# Floating Dark Slider Popup (CPU/RAM/GPU + Sliders + Media + Power!)
+# Apple Control Center Design System (Obsidian Material, 1:1 Pill Sliders)
+# Inspired by Apple WWDC Designing Fluid Interfaces (immediate response,
+# direct 1:1 manipulation, grouped hierarchy, crisp SF-style dark palette)
 # ---------------------------------------------------------------------------
+APPLE_BG = "#141416"
+APPLE_CARD = "#1E1E21"
+APPLE_ELEV = "#28282C"
+APPLE_HOVER = "#343439"
+APPLE_PRESS = "#3E3E44"
+APPLE_BORDER = "#2C2C2E"
+APPLE_TEXT = "#F5F5F7"
+APPLE_SUB = "#98989D"
+APPLE_BLUE = "#0A84FF"
+APPLE_GREEN = "#30D158"
+APPLE_AMBER = "#FF9F0A"
+APPLE_CYAN = "#64D2FF"
+APPLE_RED = "#FF453A"
+
+
+class ApplePillSlider(tk.Canvas):
+    """macOS Control Center-style 1:1 direct-manipulation pill slider."""
+
+    def __init__(self, parent, value=50, accent=APPLE_AMBER, bg=APPLE_CARD, height=26, on_change=None):
+        super().__init__(parent, height=height, bg=bg, highlightthickness=0, bd=0, cursor="hand2")
+        self._val = max(0, min(100, int(round(float(value)))))
+        self._accent = accent
+        self._on_change = on_change
+        self._h = height
+        self._dragging = False
+        self.bind("<Configure>", lambda _e: self._redraw())
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<B1-Motion>", self._on_drag)
+        self.bind("<ButtonRelease-1>", self._on_release)
+
+    def get(self) -> int:
+        return self._val
+
+    def set(self, val: float) -> None:
+        nv = max(0, min(100, int(round(float(val)))))
+        if nv != self._val:
+            self._val = nv
+            self._redraw()
+
+    def _x_to_val(self, x: float) -> int:
+        w = max(1, self.winfo_width())
+        r = self._h / 2.0
+        span = max(1.0, w - 2 * r)
+        pct = (x - r) / span * 100.0
+        return max(0, min(100, int(round(pct))))
+
+    def _on_press(self, event):
+        self._dragging = True
+        self._update_from_x(event.x)
+
+    def _on_drag(self, event):
+        if self._dragging:
+            self._update_from_x(event.x)
+
+    def _on_release(self, _event):
+        self._dragging = False
+        self._redraw()
+
+    def _update_from_x(self, x: float):
+        nv = self._x_to_val(x)
+        if nv != self._val:
+            self._val = nv
+            self._redraw()
+            if self._on_change:
+                self._on_change(nv)
+        else:
+            self._redraw()
+
+    def _draw_pill(self, x1, y1, x2, y2, fill, outline=""):
+        r = (y2 - y1) / 2.0
+        if x2 - x1 < 2 * r:
+            x2 = x1 + 2 * r
+        self.create_oval(x1, y1, x1 + 2 * r, y2, fill=fill, outline=outline)
+        self.create_oval(x2 - 2 * r, y1, x2, y2, fill=fill, outline=outline)
+        self.create_rectangle(x1 + r, y1, x2 - r, y2, fill=fill, outline="")
+
+    def _redraw(self):
+        self.delete("all")
+        w = self.winfo_width()
+        if w < 20:
+            return
+        h = self._h
+        r = h / 2.0
+        # Track pill
+        self._draw_pill(0, 1, w - 1, h - 1, fill=APPLE_ELEV)
+        # Filled portion
+        span = max(1.0, w - h)
+        cx = r + (self._val / 100.0) * span
+        self._draw_pill(0, 1, max(h, cx + r), h - 1, fill=self._accent)
+        # Crisp white thumb (slightly expanded on pointer-down for immediate tactile feedback)
+        pad = 2 if self._dragging else 3
+        self.create_oval(cx - (r - pad), pad, cx + (r - pad), h - pad, fill="#FFFFFF", outline="")
+
+
+def _make_apple_btn(parent, text, command, bg=APPLE_ELEV, hover_bg=APPLE_HOVER, press_bg=APPLE_PRESS, fg=APPLE_TEXT, font=("Segoe UI", 9, "bold"), padx=10, pady=6):
+    """Button with immediate pointer-down visual response (zero click-release lag)."""
+    lbl = tk.Label(parent, text=text, bg=bg, fg=fg, font=font, padx=padx, pady=pady, cursor="hand2")
+    state = {"bg": bg, "hover": hover_bg, "press": press_bg, "inside": False}
+
+    def set_colors(new_bg, new_hover=None, new_press=None, new_fg=None):
+        state["bg"] = new_bg
+        if new_hover:
+            state["hover"] = new_hover
+        if new_press:
+            state["press"] = new_press
+        lbl.config(bg=state["hover"] if state["inside"] else state["bg"])
+        if new_fg is not None:
+            lbl.config(fg=new_fg)
+
+    def on_enter(_e):
+        state["inside"] = True
+        lbl.config(bg=state["hover"])
+
+    def on_leave(_e):
+        state["inside"] = False
+        lbl.config(bg=state["bg"])
+
+    def on_press(_e):
+        lbl.config(bg=state["press"])
+
+    def on_release(_e):
+        lbl.config(bg=state["hover"] if state["inside"] else state["bg"])
+        if state["inside"] and command:
+            command()
+
+    lbl.bind("<Enter>", on_enter)
+    lbl.bind("<Leave>", on_leave)
+    lbl.bind("<ButtonPress-1>", on_press)
+    lbl.bind("<ButtonRelease-1>", on_release)
+    lbl._set_colors = set_colors
+    return lbl
+
+
 def _show_slider_popup_on_ui():
     global _popup_root
     if _popup_root is not None:
@@ -1376,73 +1579,114 @@ def _show_slider_popup_on_ui():
     root = tk.Toplevel(_tk_root)
     _popup_root = root
     root.title(f"WinLink — {HOSTNAME}")
-    root.configure(bg="#181c24")
+    root.overrideredirect(True)
+    root.configure(bg=APPLE_BG)
     root.attributes("-topmost", True)
+    try:
+        root.attributes("-alpha", 0.0)
+    except Exception:
+        pass
     root.resizable(False, False)
 
-    w, h = 365, 445
-    sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-    root.geometry(f"{w}x{h}+{sw - w - 16}+{sh - h - 60}")
-
-    style = ttk.Style(root)
-    style.theme_use("clam")
-    style.configure("TScale", background="#181c24", troughcolor="#2c3340", sliderthickness=16)
+    outer = tk.Frame(root, bg=APPLE_BG, highlightthickness=1, highlightbackground=APPLE_BORDER)
+    outer.pack(fill="both", expand=True)
 
     # Header
-    hdr = tk.Frame(root, bg="#181c24")
-    hdr.pack(fill="x", padx=14, pady=(10, 4))
-    tk.Label(hdr, text=f"WinLink · {HOSTNAME}", fg="#ffffff", bg="#181c24", font=("Segoe UI", 11, "bold")).pack(side="left")
-    tk.Button(
-        hdr, text="⚙", bg="#263042", fg="#d0d7e2", activebackground="#3a4963",
-        activeforeground="#ffffff", relief="flat", font=("Segoe UI", 10, "bold"),
-        padx=6, pady=0, command=open_settings_window,
-    ).pack(side="right", padx=(6, 0))
-    tk.Label(
-        hdr,
-        text="● HA Online" if _state["mqtt_connected"] else "● HA Offline",
-        fg="#4caf50" if _state["mqtt_connected"] else "#ef5350",
-        bg="#181c24", font=("Segoe UI", 9, "bold"),
+    hdr = tk.Frame(outer, bg=APPLE_BG)
+    hdr.pack(fill="x", padx=14, pady=(12, 8))
+    title_col = tk.Frame(hdr, bg=APPLE_BG)
+    title_col.pack(side="left")
+    tk.Label(title_col, text=HOSTNAME, fg=APPLE_TEXT, bg=APPLE_BG, font=("Segoe UI Semibold", 11)).pack(anchor="w")
+    status_var = tk.StringVar(master=root, value="● Home Assistant" if _state["mqtt_connected"] else "● Offline")
+    status_lbl = tk.Label(
+        title_col, textvariable=status_var,
+        fg=APPLE_GREEN if _state["mqtt_connected"] else APPLE_RED,
+        bg=APPLE_BG, font=("Segoe UI", 8, "bold"),
+    )
+    status_lbl.pack(anchor="w")
+    _make_apple_btn(
+        hdr, "⚙", open_settings_window, bg=APPLE_CARD, hover_bg=APPLE_HOVER, press_bg=APPLE_PRESS,
+        fg=APPLE_TEXT, font=("Segoe UI", 11), padx=9, pady=4,
     ).pack(side="right")
 
-    # Live CPU / RAM / GPU metrics bar
-    mbar = tk.Frame(root, bg="#212733", highlightthickness=1, highlightbackground="#2f3848")
-    mbar.pack(fill="x", padx=14, pady=(4, 6))
-    cpu_var = tk.StringVar(master=root, value=f"CPU  {_state['cpu']:.0f}%")
-    ram_var = tk.StringVar(master=root, value=f"RAM  {_state['ram']:.0f}%")
-    gpu_var = tk.StringVar(master=root, value=f"GPU  {_state['gpu']:.0f}%")
-    tk.Label(mbar, textvariable=cpu_var, fg="#42a5f5", bg="#212733", font=("Segoe UI", 9, "bold")).pack(side="left", expand=True, pady=5)
-    tk.Label(mbar, textvariable=ram_var, fg="#ab47bc", bg="#212733", font=("Segoe UI", 9, "bold")).pack(side="left", expand=True, pady=5)
-    tk.Label(mbar, textvariable=gpu_var, fg="#66bb6a", bg="#212733", font=("Segoe UI", 9, "bold")).pack(side="left", expand=True, pady=5)
+    # Control Center Quick Toggle Tiles (Auto Brightness + LG32 Sync)
+    trow = tk.Frame(outer, bg=APPLE_BG)
+    trow.pack(fill="x", padx=14, pady=(0, 8))
+
+    def _tile_style(active, accent):
+        if active:
+            return accent, accent, APPLE_PRESS, "#FFFFFF"
+        return APPLE_CARD, APPLE_ELEV, APPLE_PRESS, APPLE_SUB
+
+    def on_toggle_auto():
+        nxt = not _state["auto_brightness"]
+        _state["auto_brightness"] = nxt
+        if nxt:
+            _state["lg32_sync"] = True
+        _sync_tiles()
+
+        def _do():
+            set_auto_brightness(nxt, manual_pause=False)
+            if nxt:
+                set_lg32_sync(True)
+
+        threading.Thread(target=_do, daemon=True).start()
+
+    def on_toggle_lg32():
+        nxt = not _state["lg32_sync"]
+        _state["lg32_sync"] = nxt
+        _sync_tiles()
+        threading.Thread(target=set_lg32_sync, args=(nxt,), daemon=True).start()
+
+    auto_tile = _make_apple_btn(trow, "☀  Auto Jasność", on_toggle_auto, padx=10, pady=8, font=("Segoe UI Semibold", 9))
+    auto_tile.pack(side="left", expand=True, fill="x", padx=(0, 4))
+    sync_tile = _make_apple_btn(trow, "💡  Ambient", on_toggle_lg32, padx=10, pady=8, font=("Segoe UI Semibold", 9))
+    sync_tile.pack(side="left", expand=True, fill="x", padx=(4, 0))
+
+    def _sync_tiles():
+        abg, ahov, aprs, afg = _tile_style(_state["auto_brightness"], APPLE_GREEN)
+        auto_tile._set_colors(abg, ahov, aprs, afg)
+        auto_tile.config(text="☀  Auto · WŁ" if _state["auto_brightness"] else "☀  Auto · WYŁ")
+        sbg, shov, sprs, sfg = _tile_style(_state["lg32_sync"], APPLE_AMBER)
+        sync_tile._set_colors(sbg, shov, sprs, sfg)
+        sync_tile.config(text="💡  Ambient · WŁ" if _state["lg32_sync"] else "💡  Ambient · WYŁ")
+
+    _sync_tiles()
 
     timers = {}
     last_user_edit = {"all": 0.0, "ext": 0.0, "laptop": 0.0, "vol": 0.0}
     syncing_ui = {"active": False}
 
-    def set_slider_ui(var, lbl, val):
-        if var is None or lbl is None:
+    def set_slider_ui(sld, lbl, val):
+        if sld is None or lbl is None:
             return
         iv = max(0, min(100, int(round(val))))
         syncing_ui["active"] = True
         try:
-            var.set(float(iv))
+            sld.set(iv)
             lbl.set(f"{iv}%")
         finally:
             syncing_ui["active"] = False
 
-    def add_slider(key, label_text, init_val, color, on_commit, on_live=None):
-        row = tk.Frame(root, bg="#181c24")
-        row.pack(fill="x", padx=14, pady=3)
-        top = tk.Frame(row, bg="#181c24")
-        top.pack(fill="x")
-        tk.Label(top, text=label_text, fg="#d0d7e2", bg="#181c24", font=("Segoe UI", 9)).pack(side="left")
-        val_var = tk.StringVar(master=root, value=f"{init_val}%")
-        tk.Label(top, textvariable=val_var, fg=color, bg="#181c24", font=("Segoe UI", 9, "bold")).pack(side="right")
-        var = tk.DoubleVar(master=root, value=float(init_val))
+    def make_card(parent, title=None):
+        card = tk.Frame(parent, bg=APPLE_CARD, highlightthickness=1, highlightbackground=APPLE_BORDER)
+        card.pack(fill="x", padx=14, pady=(0, 8))
+        if title:
+            tk.Label(card, text=title, fg=APPLE_SUB, bg=APPLE_CARD, font=("Segoe UI Semibold", 8)).pack(anchor="w", padx=12, pady=(8, 2))
+        return card
 
-        def _changed(v):
+    def add_slider(card, key, label_text, init_val, accent, on_commit, on_live=None):
+        row = tk.Frame(card, bg=APPLE_CARD)
+        row.pack(fill="x", padx=12, pady=(4, 6))
+        top = tk.Frame(row, bg=APPLE_CARD)
+        top.pack(fill="x", pady=(0, 3))
+        tk.Label(top, text=label_text, fg=APPLE_TEXT, bg=APPLE_CARD, font=("Segoe UI", 9)).pack(side="left")
+        val_var = tk.StringVar(master=root, value=f"{init_val}%")
+        tk.Label(top, textvariable=val_var, fg=APPLE_SUB, bg=APPLE_CARD, font=("Segoe UI Semibold", 9)).pack(side="right")
+
+        def _changed(iv):
             if syncing_ui["active"]:
                 return
-            iv = int(round(float(v)))
             val_var.set(f"{iv}%")
             last_user_edit[key] = time.monotonic()
             if on_live:
@@ -1450,71 +1694,44 @@ def _show_slider_popup_on_ui():
             if key in timers:
                 root.after_cancel(timers[key])
             timers[key] = root.after(
-                100, lambda val=iv: threading.Thread(target=on_commit, args=(val,), daemon=True).start()
+                80, lambda val=iv: threading.Thread(target=on_commit, args=(val,), daemon=True).start()
             )
 
-        ttk.Scale(row, from_=0, to=100, variable=var, command=_changed).pack(fill="x", pady=(1, 2))
-        return var, val_var
+        sld = ApplePillSlider(row, value=init_val, accent=accent, bg=APPLE_CARD, height=24, on_change=_changed)
+        sld.pack(fill="x")
+        return sld, val_var
 
-    v_ext = l_ext = v_lap = l_lap = None
+    # Display Card
+    disp_card = make_card(outer, "EKRANY")
+    s_ext = l_ext = s_lap = l_lap = None
 
     def on_all_live(iv):
         now = time.monotonic()
         last_user_edit["ext"] = now
         last_user_edit["laptop"] = now
         lap_v, ext_v = map_brightness(iv)
-        set_slider_ui(v_ext, l_ext, ext_v)
-        set_slider_ui(v_lap, l_lap, lap_v)
+        set_slider_ui(s_ext, l_ext, ext_v)
+        set_slider_ui(s_lap, l_lap, lap_v)
 
     def on_sub_live(_iv):
         last_user_edit["all"] = time.monotonic()
         vals = []
-        if v_ext is not None:
-            vals.append(v_ext.get())
-        if v_lap is not None:
-            vals.append(v_lap.get())
+        if s_ext is not None:
+            vals.append(s_ext.get())
+        if s_lap is not None:
+            vals.append(s_lap.get())
         if vals:
-            set_slider_ui(v_all, l_all, round(sum(vals) / len(vals)))
+            set_slider_ui(s_all, l_all, round(sum(vals) / len(vals)))
 
-    v_all, l_all = add_slider("all", "Jasność (Wszystkie)", _state["bri_all"], "#ffc107", lambda v: set_brightness_target("all", v), on_live=on_all_live)
+    s_all, l_all = add_slider(disp_card, "all", "Wszystkie", _state["bri_all"], APPLE_AMBER, lambda v: set_brightness_target("all", v), on_live=on_all_live)
     if _state["has_ext"]:
-        v_ext, l_ext = add_slider("ext", f"{_state['ext_name']} (DDC/CI)", _state["bri_ext"], "#ffb74d", lambda v: set_brightness_target("ext", v), on_live=on_sub_live)
+        s_ext, l_ext = add_slider(disp_card, "ext", _state["ext_name"], _state["bri_ext"], "#FFB340", lambda v: set_brightness_target("ext", v), on_live=on_sub_live)
     if _state["has_laptop"]:
-        v_lap, l_lap = add_slider("laptop", "Ekran Laptopa", _state["bri_laptop"], "#ffd54f", lambda v: set_brightness_target("laptop", v), on_live=on_sub_live)
-    v_vol, l_vol = add_slider("vol", "Głośność Windows", _state["volume"], "#26c6da", lambda v: set_volume(v))
+        s_lap, l_lap = add_slider(disp_card, "laptop", "Ekran laptopa", _state["bri_laptop"], "#FFD60A", lambda v: set_brightness_target("laptop", v), on_live=on_sub_live)
 
-    def refresh_popup_live():
-        if _popup_root is None:
-            return
-        try:
-            cpu_var.set(f"CPU  {_state['cpu']:.0f}%")
-            ram_var.set(f"RAM  {_state['ram']:.0f}%")
-            gpu_var.set(f"GPU  {_state['gpu']:.0f}%")
-
-            vol, _, _ = get_audio_state()
-            now = time.monotonic()
-            if vol is not None and (now - last_user_edit["vol"]) > 1.2:
-                if int(round(v_vol.get())) != vol:
-                    set_slider_ui(v_vol, l_vol, vol)
-            if (now - last_user_edit["all"]) > 1.5:
-                if int(round(v_all.get())) != _state["bri_all"]:
-                    set_slider_ui(v_all, l_all, _state["bri_all"])
-            if v_ext is not None and (now - last_user_edit["ext"]) > 1.5:
-                if int(round(v_ext.get())) != _state["bri_ext"]:
-                    set_slider_ui(v_ext, l_ext, _state["bri_ext"])
-            if v_lap is not None and (now - last_user_edit["laptop"]) > 1.5:
-                if int(round(v_lap.get())) != _state["bri_laptop"]:
-                    set_slider_ui(v_lap, l_lap, _state["bri_laptop"])
-
-            root.after(600, refresh_popup_live)
-        except Exception:
-            pass
-
-    root.after(600, refresh_popup_live)
-
-    # Quick brightness presets row
-    prow = tk.Frame(root, bg="#181c24")
-    prow.pack(fill="x", padx=14, pady=(6, 4))
+    # Segmented Brightness Presets inside Display Card
+    prow = tk.Frame(disp_card, bg=APPLE_CARD)
+    prow.pack(fill="x", padx=12, pady=(2, 10))
 
     def preset(val):
         now = time.monotonic()
@@ -1522,39 +1739,92 @@ def _show_slider_popup_on_ui():
         last_user_edit["ext"] = now
         last_user_edit["laptop"] = now
         lap_v, ext_v = map_brightness(val)
-        set_slider_ui(v_all, l_all, val)
-        set_slider_ui(v_ext, l_ext, ext_v)
-        set_slider_ui(v_lap, l_lap, lap_v)
+        set_slider_ui(s_all, l_all, val)
+        set_slider_ui(s_ext, l_ext, ext_v)
+        set_slider_ui(s_lap, l_lap, lap_v)
         threading.Thread(target=set_brightness_target, args=("all", val), daemon=True).start()
 
-    for p in (20, 50, 80, 100):
-        tk.Button(
-            prow, text=f"{p}%", bg="#263042", fg="#ffffff", activebackground="#3a4963",
-            activeforeground="#ffffff", relief="flat", font=("Segoe UI", 9, "bold"),
-            command=lambda val=p: preset(val),
-        ).pack(side="left", expand=True, fill="x", padx=2)
+    for idx_p, p in enumerate((20, 50, 80, 100)):
+        _make_apple_btn(
+            prow, f"{p}%", lambda val=p: preset(val),
+            bg=APPLE_ELEV, hover_bg=APPLE_HOVER, press_bg=APPLE_AMBER,
+            fg=APPLE_TEXT, font=("Segoe UI Semibold", 8), padx=6, pady=4,
+        ).pack(side="left", expand=True, fill="x", padx=(0 if idx_p == 0 else 4, 0))
 
-    def btn(parent, text, bg, abg, fn):
-        tk.Button(
-            parent, text=text, bg=bg, fg="#ffffff", activebackground=abg,
-            activeforeground="#ffffff", relief="flat", font=("Segoe UI", 9, "bold"),
-            command=lambda: threading.Thread(target=fn, daemon=True).start(),
-        ).pack(side="left", expand=True, fill="x", padx=2)
+    # Audio & Media Card
+    aud_card = make_card(outer, "DŹWIĘK I MEDIA")
+    s_vol, l_vol = add_slider(aud_card, "vol", "Głośność", _state["volume"], APPLE_BLUE, lambda v: set_volume(v))
 
-    # Media controls row (Prev / Play-Pause / Next)
-    medrow = tk.Frame(root, bg="#181c24")
-    medrow.pack(fill="x", padx=14, pady=(4, 4))
-    btn(medrow, "⏮ Poprzedni", "#1e3a5f", "#2b5285", lambda: send_media_key(VK_MEDIA_PREV_TRACK))
-    btn(medrow, "⏯ Play / Pauza", "#1e4d3b", "#296b52", lambda: send_media_key(VK_MEDIA_PLAY_PAUSE))
-    btn(medrow, "Następny ⏭", "#1e3a5f", "#2b5285", lambda: send_media_key(VK_MEDIA_NEXT_TRACK))
+    medrow = tk.Frame(aud_card, bg=APPLE_CARD)
+    medrow.pack(fill="x", padx=12, pady=(2, 10))
+    for idx_m, (txt, fn) in enumerate([
+        ("⏮", lambda: send_media_key(VK_MEDIA_PREV_TRACK)),
+        ("⏯  Play / Pauza", lambda: send_media_key(VK_MEDIA_PLAY_PAUSE)),
+        ("⏭", lambda: send_media_key(VK_MEDIA_NEXT_TRACK)),
+        ("🔇", lambda: set_mute(not _state["muted"])),
+    ]):
+        _make_apple_btn(
+            medrow, txt, lambda f=fn: threading.Thread(target=f, daemon=True).start(),
+            bg=APPLE_ELEV, hover_bg=APPLE_HOVER, press_bg=APPLE_BLUE,
+            fg=APPLE_TEXT, font=("Segoe UI Semibold", 9), padx=8, pady=5,
+        ).pack(side="left", expand=(idx_m == 1), fill="x", padx=(0 if idx_m == 0 else 4, 0))
 
-    # Action buttons row (Mute, Screen Off, Lock, Sleep!)
-    arow = tk.Frame(root, bg="#181c24")
-    arow.pack(fill="x", padx=14, pady=(4, 10))
-    btn(arow, "Wycisz", "#1f4247", "#2b5c63", lambda: set_mute(not _state["muted"]))
-    btn(arow, "Wygaś", "#3d2845", "#593a66", screen_off)
-    btn(arow, "Blokuj", "#2d3548", "#414d69", lock_screen)
-    btn(arow, "Uśpij", "#6b3b1f", "#8f4f2a", lambda: suspend_pc(False))
+    # System Telemetry + Power Footer
+    foot = tk.Frame(outer, bg=APPLE_CARD, highlightthickness=1, highlightbackground=APPLE_BORDER)
+    foot.pack(fill="x", padx=14, pady=(0, 12))
+    cpu_var = tk.StringVar(master=root, value=f"CPU {_state['cpu']:.0f}%")
+    ram_var = tk.StringVar(master=root, value=f"RAM {_state['ram']:.0f}%")
+    gpu_var = tk.StringVar(master=root, value=f"GPU {_state['gpu']:.0f}%")
+    mrow = tk.Frame(foot, bg=APPLE_CARD)
+    mrow.pack(fill="x", padx=10, pady=(7, 6))
+    tk.Label(mrow, textvariable=cpu_var, fg=APPLE_BLUE, bg=APPLE_CARD, font=("Segoe UI Semibold", 8)).pack(side="left", expand=True)
+    tk.Label(mrow, textvariable=ram_var, fg=APPLE_CYAN, bg=APPLE_CARD, font=("Segoe UI Semibold", 8)).pack(side="left", expand=True)
+    tk.Label(mrow, textvariable=gpu_var, fg=APPLE_GREEN, bg=APPLE_CARD, font=("Segoe UI Semibold", 8)).pack(side="left", expand=True)
+
+    arow = tk.Frame(foot, bg=APPLE_CARD)
+    arow.pack(fill="x", padx=10, pady=(0, 8))
+    for idx_a, (txt, fn, pcol) in enumerate([
+        ("Wygaś", screen_off, APPLE_HOVER),
+        ("Blokuj", lock_screen, APPLE_HOVER),
+        ("Uśpij", lambda: suspend_pc(False), APPLE_RED),
+    ]):
+        _make_apple_btn(
+            arow, txt, lambda f=fn: threading.Thread(target=f, daemon=True).start(),
+            bg=APPLE_ELEV, hover_bg=APPLE_HOVER, press_bg=pcol,
+            fg=APPLE_TEXT, font=("Segoe UI Semibold", 8), padx=8, pady=5,
+        ).pack(side="left", expand=True, fill="x", padx=(0 if idx_a == 0 else 4, 0))
+
+    def refresh_popup_live():
+        if _popup_root is None:
+            return
+        try:
+            cpu_var.set(f"CPU {_state['cpu']:.0f}%")
+            ram_var.set(f"RAM {_state['ram']:.0f}%")
+            gpu_var.set(f"GPU {_state['gpu']:.0f}%")
+            status_var.set("● Home Assistant" if _state["mqtt_connected"] else "● Offline")
+            status_lbl.config(fg=APPLE_GREEN if _state["mqtt_connected"] else APPLE_RED)
+            _sync_tiles()
+
+            vol, _, _ = get_audio_state()
+            now = time.monotonic()
+            if vol is not None and (now - last_user_edit["vol"]) > 1.2:
+                if s_vol.get() != vol:
+                    set_slider_ui(s_vol, l_vol, vol)
+            if (now - last_user_edit["all"]) > 1.5:
+                if s_all.get() != _state["bri_all"]:
+                    set_slider_ui(s_all, l_all, _state["bri_all"])
+            if s_ext is not None and (now - last_user_edit["ext"]) > 1.5:
+                if s_ext.get() != _state["bri_ext"]:
+                    set_slider_ui(s_ext, l_ext, _state["bri_ext"])
+            if s_lap is not None and (now - last_user_edit["laptop"]) > 1.5:
+                if s_lap.get() != _state["bri_laptop"]:
+                    set_slider_ui(s_lap, l_lap, _state["bri_laptop"])
+
+            root.after(600, refresh_popup_live)
+        except Exception:
+            pass
+
+    root.after(600, refresh_popup_live)
 
     def on_close():
         global _popup_root
@@ -1579,11 +1849,40 @@ def _show_slider_popup_on_ui():
     root.bind("<Escape>", lambda e: on_close())
     root.bind("<FocusOut>", on_focus_out)
     root.update_idletasks()
-    pw = max(370, root.winfo_reqwidth() + 24)
-    ph = root.winfo_reqheight() + 14
-    sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-    root.geometry(f"{pw}x{ph}+{sw - pw - 16}+{sh - ph - 60}")
-    root.after(50, root.focus_force)
+    pw = max(356, root.winfo_reqwidth())
+    ph = root.winfo_reqheight()
+    # Anchor flyout flush above the taskbar right next to the tray icon (SPI_GETWORKAREA)
+    wa = wt.RECT()
+    if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(wa), 0):
+        w_left, w_top, w_right, w_bottom = wa.left, wa.top, wa.right, wa.bottom
+    else:
+        w_left, w_top = 0, 0
+        w_right, w_bottom = root.winfo_screenwidth(), root.winfo_screenheight() - 48
+    pt = wt.POINT()
+    if _hover_state["x"] > 0 and (time.monotonic() - _hover_state["ts"]) < 5.0:
+        cx = _hover_state["x"]
+    elif ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+        cx = pt.x
+    else:
+        cx = w_right - pw // 2
+    px = max(w_left + 10, min(w_right - pw - 10, cx - pw // 2))
+    py = max(w_top + 10, w_bottom - ph - 10)
+    root.geometry(f"{pw}x{ph}+{px}+{py}")
+
+    # Smooth, interruptible Apple-style fade-in (100ms)
+    def _fade_in(step=1):
+        if _popup_root is None:
+            return
+        try:
+            a = min(0.98, step * 0.20)
+            root.attributes("-alpha", a)
+            if a < 0.98:
+                root.after(18, lambda: _fade_in(step + 1))
+        except Exception:
+            pass
+
+    root.after(10, _fade_in)
+    root.after(40, root.focus_force)
 
 
 def _show_settings_window_on_ui():
@@ -1601,65 +1900,65 @@ def _show_settings_window_on_ui():
     win = tk.Toplevel(_tk_root)
     _settings_root = win
     win.title("WinLink — Ustawienia")
-    win.configure(bg="#181c24")
+    win.configure(bg=APPLE_BG)
     win.attributes("-topmost", True)
     win.resizable(True, True)
 
     style = ttk.Style(win)
     style.theme_use("clam")
-    style.configure("WL.TNotebook", background="#181c24", borderwidth=0)
-    style.configure("WL.TNotebook.Tab", background="#232a36", foreground="#b0bac9", padding=[12, 6], font=("Segoe UI", 9, "bold"))
-    style.map("WL.TNotebook.Tab", background=[("selected", "#2f3b52")], foreground=[("selected", "#ffffff")])
-    style.configure("TScale", background="#181c24", troughcolor="#2c3340", sliderthickness=14)
-    style.configure("WL.TCheckbutton", background="#181c24", foreground="#e6edf3", font=("Segoe UI", 9), indicatorsize=14)
+    style.configure("WL.TNotebook", background=APPLE_BG, borderwidth=0)
+    style.configure("WL.TNotebook.Tab", background=APPLE_CARD, foreground=APPLE_SUB, padding=[14, 7], font=("Segoe UI Semibold", 9), borderwidth=0)
+    style.map("WL.TNotebook.Tab", background=[("selected", APPLE_ELEV)], foreground=[("selected", APPLE_TEXT)])
+    style.configure("WL.TCheckbutton", background=APPLE_BG, foreground=APPLE_TEXT, font=("Segoe UI", 9), indicatorsize=14)
     style.map(
         "WL.TCheckbutton",
-        background=[("active", "#181c24")],
-        foreground=[("active", "#ffffff")],
-        indicatorcolor=[("selected", "#4caf50"), ("!selected", "#263042")],
+        background=[("active", APPLE_BG)],
+        foreground=[("active", "#FFFFFF")],
+        indicatorcolor=[("selected", APPLE_GREEN), ("!selected", APPLE_ELEV)],
     )
-    style.configure("WLSmall.TCheckbutton", background="#181c24", foreground="#d0d7e2", font=("Segoe UI", 8), indicatorsize=13)
+    style.configure("WLSmall.TCheckbutton", background=APPLE_BG, foreground=APPLE_SUB, font=("Segoe UI", 8), indicatorsize=13)
     style.map(
         "WLSmall.TCheckbutton",
-        background=[("active", "#181c24")],
-        foreground=[("active", "#ffffff")],
-        indicatorcolor=[("selected", "#4caf50"), ("!selected", "#263042")],
+        background=[("active", APPLE_BG)],
+        foreground=[("active", APPLE_TEXT)],
+        indicatorcolor=[("selected", APPLE_GREEN), ("!selected", APPLE_ELEV)],
     )
 
-    tk.Label(win, text="⚙ Ustawienia WinLink", fg="#ffffff", bg="#181c24", font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=16, pady=(10, 4))
+    tk.Label(win, text="Ustawienia WinLink", fg=APPLE_TEXT, bg=APPLE_BG, font=("Segoe UI Semibold", 13)).pack(anchor="w", padx=16, pady=(12, 4))
 
-    brow = tk.Frame(win, bg="#181c24")
+    brow = tk.Frame(win, bg=APPLE_BG)
     brow.pack(side="bottom", fill="x", padx=14, pady=(4, 12))
-    status_lbl = tk.Label(win, text="", fg="#ef5350", bg="#181c24", font=("Segoe UI", 8))
+    status_lbl = tk.Label(win, text="", fg=APPLE_RED, bg=APPLE_BG, font=("Segoe UI", 8))
     status_lbl.pack(side="bottom", anchor="w", padx=16)
 
     nb = ttk.Notebook(win, style="WL.TNotebook")
     nb.pack(fill="both", expand=True, padx=14, pady=(2, 4))
 
-    tab_gen = tk.Frame(nb, bg="#181c24")
-    tab_bri = tk.Frame(nb, bg="#181c24")
+    tab_gen = tk.Frame(nb, bg=APPLE_BG)
+    tab_bri = tk.Frame(nb, bg=APPLE_BG)
     nb.add(tab_gen, text="Ogólne i MQTT")
     nb.add(tab_bri, text="Jasność monitorów")
 
     # ---------------- TAB 1: Ogólne i MQTT (compact 2-col layout) ----------------
-    form = tk.Frame(tab_gen, bg="#181c24")
-    form.pack(fill="x", padx=10, pady=(6, 2))
+    form = tk.Frame(tab_gen, bg=APPLE_BG)
+    form.pack(fill="x", padx=10, pady=(8, 2))
     form.columnconfigure(0, weight=3)
     form.columnconfigure(1, weight=2)
 
     def add_grid_field(row, col, label, value, show=None):
-        f = tk.Frame(form, bg="#181c24")
+        f = tk.Frame(form, bg=APPLE_BG)
         f.grid(row=row, column=col, sticky="ew", padx=(0 if col == 0 else 8, 0), pady=2)
-        tk.Label(f, text=label, fg="#b0bac9", bg="#181c24", font=("Segoe UI", 8)).pack(anchor="w")
+        tk.Label(f, text=label, fg=APPLE_SUB, bg=APPLE_BG, font=("Segoe UI", 8)).pack(anchor="w")
         var = tk.StringVar(master=win, value=str(value))
         ent = tk.Entry(
-            f, textvariable=var, bg="#232a36", fg="#ffffff", insertbackground="#ffffff",
-            relief="flat", font=("Segoe UI", 9), show=show or "",
+            f, textvariable=var, bg=APPLE_CARD, fg=APPLE_TEXT, insertbackground=APPLE_TEXT,
+            relief="flat", highlightthickness=1, highlightbackground=APPLE_BORDER, highlightcolor=APPLE_BLUE,
+            font=("Segoe UI", 9), show=show or "",
         )
-        ent.pack(fill="x", ipady=3, pady=(1, 0))
+        ent.pack(fill="x", ipady=4, pady=(2, 0))
         return var, ent
 
-    v_host, _ = add_grid_field(0, 0, "Broker MQTT (IP / host)", cfg.get("host", "192.168.1.70"))
+    v_host, _ = add_grid_field(0, 0, "Broker MQTT (IP / host)", cfg.get("host", "homeassistant.local"))
     v_port, _ = add_grid_field(0, 1, "Port MQTT", cfg.get("port", 1883))
     v_user, _ = add_grid_field(1, 0, "Użytkownik MQTT", cfg.get("user", ""))
     v_pass, e_pass = add_grid_field(1, 1, "Hasło MQTT", cfg.get("password", ""), show="•")
@@ -1726,6 +2025,8 @@ def _show_settings_window_on_ui():
     v_ext_max = tk.StringVar(master=win, value=str(cal["ext_max"]))
     v_lap_min = tk.StringVar(master=win, value=str(cal["laptop_min"]))
     v_lap_max = tk.StringVar(master=win, value=str(cal["laptop_max"]))
+    v_sys_min = tk.StringVar(master=win, value=str(cal["sys_min"]))
+    v_sys_max = tk.StringVar(master=win, value=str(cal["sys_max"]))
 
     def make_spin(parent, var, from_, to_, inc=1, fmt=None, width=8):
         kw = dict(
@@ -1736,6 +2037,17 @@ def _show_settings_window_on_ui():
         if fmt:
             kw["format"] = fmt
         return tk.Spinbox(parent, **kw)
+
+    # System / Auto brightness limits box
+    sys_box = tk.Frame(tab_bri, bg=APPLE_CARD, highlightthickness=1, highlightbackground=APPLE_BORDER)
+    sys_box.pack(fill="x", padx=10, pady=(2, 6))
+    tk.Label(sys_box, text="Limity sterowania przez system / HA (Auto)", fg=APPLE_GREEN, bg=APPLE_CARD, font=("Segoe UI Semibold", 9)).grid(
+        row=0, column=0, columnspan=4, sticky="w", padx=10, pady=(6, 4)
+    )
+    tk.Label(sys_box, text="Min Auto (%):", fg=APPLE_TEXT, bg=APPLE_CARD, font=("Segoe UI", 9)).grid(row=1, column=0, sticky="w", padx=(10, 4), pady=(2, 8))
+    make_spin(sys_box, v_sys_min, 0, 100, 1).grid(row=1, column=1, sticky="w", padx=(0, 12), pady=(2, 8))
+    tk.Label(sys_box, text="Max Auto (%):", fg=APPLE_TEXT, bg=APPLE_CARD, font=("Segoe UI", 9)).grid(row=1, column=2, sticky="w", padx=(4, 4), pady=(2, 8))
+    make_spin(sys_box, v_sys_max, 0, 100, 1).grid(row=1, column=3, sticky="w", padx=(0, 10), pady=(2, 8))
 
     # External monitor box
     ext_box = tk.Frame(tab_bri, bg="#212733", highlightthickness=1, highlightbackground="#2f3848")
@@ -1772,15 +2084,15 @@ def _show_settings_window_on_ui():
     prev_var = tk.StringVar(master=win, value="")
     tk.Label(prev_box, textvariable=prev_var, fg="#e6edf3", bg="#1d232e", font=("Consolas", 9), justify="left").pack(anchor="w", padx=8, pady=(0, 6))
 
-    # Live test slider
-    test_frame = tk.Frame(tab_bri, bg="#181c24")
+    # Live test slider (Apple Pill Slider)
+    test_frame = tk.Frame(tab_bri, bg=APPLE_BG)
     test_frame.pack(fill="x", padx=10, pady=(2, 6))
-    test_hdr = tk.Frame(test_frame, bg="#181c24")
-    test_hdr.pack(fill="x")
-    tk.Label(test_hdr, text="Test na żywo (Wszystkie):", fg="#d0d7e2", bg="#181c24", font=("Segoe UI", 9)).pack(side="left")
+    test_hdr = tk.Frame(test_frame, bg=APPLE_BG)
+    test_hdr.pack(fill="x", pady=(0, 3))
+    tk.Label(test_hdr, text="Test na żywo (Wszystkie):", fg=APPLE_TEXT, bg=APPLE_BG, font=("Segoe UI", 9)).pack(side="left")
     test_lbl = tk.StringVar(master=win, value=f"{_state['bri_all']}%")
-    tk.Label(test_hdr, textvariable=test_lbl, fg="#ffc107", bg="#181c24", font=("Segoe UI", 9, "bold")).pack(side="right")
-    test_var = tk.DoubleVar(master=win, value=float(_state["bri_all"]))
+    tk.Label(test_hdr, textvariable=test_lbl, fg=APPLE_AMBER, bg=APPLE_BG, font=("Segoe UI Semibold", 9)).pack(side="right")
+    test_val_box = {"v": int(_state["bri_all"])}
     test_timer = {"id": None}
 
     def parse_cal_fields():
@@ -1790,6 +2102,8 @@ def _show_settings_window_on_ui():
         ext_max = int(round(float(v_ext_max.get().strip().replace(",", ".") or "100")))
         lap_min = int(round(float(v_lap_min.get().strip().replace(",", ".") or "0")))
         lap_max = int(round(float(v_lap_max.get().strip().replace(",", ".") or "100")))
+        sys_min = int(round(float(v_sys_min.get().strip().replace(",", ".") or "0")))
+        sys_max = int(round(float(v_sys_max.get().strip().replace(",", ".") or "100")))
         if not (-100 <= ext_off <= 100):
             raise ValueError("Offset musi być w zakresie -100..100")
         if not (0.1 <= ext_mul <= 3.0):
@@ -1798,6 +2112,8 @@ def _show_settings_window_on_ui():
             raise ValueError("Min/Max zewnętrznego: 0..100 (Min ≤ Max)")
         if not (0 <= lap_min <= 100 and 0 <= lap_max <= 100 and lap_min <= lap_max):
             raise ValueError("Min/Max laptopa: 0..100 (Min ≤ Max)")
+        if not (0 <= sys_min <= 100 and 0 <= sys_max <= 100 and sys_min <= sys_max):
+            raise ValueError("Min/Max Auto: 0..100 (Min ≤ Max)")
         return {
             "ext_offset": ext_off,
             "ext_multiplier": round(ext_mul, 3),
@@ -1805,6 +2121,8 @@ def _show_settings_window_on_ui():
             "ext_max": ext_max,
             "laptop_min": lap_min,
             "laptop_max": lap_max,
+            "sys_min": sys_min,
+            "sys_max": sys_max,
         }
 
     def update_preview(*_args):
@@ -1812,16 +2130,17 @@ def _show_settings_window_on_ui():
             c = parse_cal_fields()
             lines = []
             for sample in (0, 25, 50, 75, 100):
-                lv, ev = map_brightness(sample, c)
+                clamped = max(c["sys_min"], min(c["sys_max"], sample))
+                lv, ev = map_brightness(clamped, c)
                 lines.append(f"  {sample:3d}%  →  Laptop: {lv:3d}%   |   Zew.: {ev:3d}%")
             prev_var.set("\n".join(lines))
-            cur_m = int(round(test_var.get()))
-            lv, ev = map_brightness(cur_m, c)
+            cur_m = int(round(test_val_box["v"]))
+            lv, ev = map_brightness(max(c["sys_min"], min(c["sys_max"], cur_m)), c)
             test_lbl.set(f"{cur_m}%  (L:{lv}% / Z:{ev}%)")
         except Exception:
             prev_var.set("  Wpisz poprawne wartości liczbowe...")
 
-    for sv in (v_ext_off, v_ext_mul, v_ext_min, v_ext_max, v_lap_min, v_lap_max):
+    for sv in (v_ext_off, v_ext_mul, v_ext_min, v_ext_max, v_lap_min, v_lap_max, v_sys_min, v_sys_max):
         sv.trace_add("write", update_preview)
     update_preview()
 
@@ -1838,24 +2157,29 @@ def _show_settings_window_on_ui():
         v_ext_max.set(str(clean["ext_max"]))
         v_lap_min.set(str(clean["laptop_min"]))
         v_lap_max.set(str(clean["laptop_max"]))
+        v_sys_min.set(str(clean["sys_min"]))
+        v_sys_max.set(str(clean["sys_max"]))
         tgt = _state["bri_all"] if master_val is None else int(round(master_val))
-        lv, ev = map_brightness(tgt, clean)
-        status_lbl.config(text=f"Zastosowano kalibrację (Wejście {tgt}% → Laptop {lv}%, Zew. {ev}%)", fg="#66bb6a")
+        clamped = max(clean["sys_min"], min(clean["sys_max"], tgt))
+        lv, ev = map_brightness(clamped, clean)
+        status_lbl.config(text=f"Zastosowano (Auto {tgt}%→{clamped}% | Laptop {lv}%, Zew. {ev}%)", fg="#66bb6a")
         threading.Thread(target=set_brightness_target, args=("all", tgt, True), daemon=True).start()
 
     def on_test_slide(v):
         iv = int(round(float(v)))
+        test_val_box["v"] = iv
         try:
             c = parse_cal_fields()
-            lv, ev = map_brightness(iv, c)
+            clamped = max(c["sys_min"], min(c["sys_max"], iv))
+            lv, ev = map_brightness(clamped, c)
             test_lbl.set(f"{iv}%  (L:{lv}% / Z:{ev}%)")
         except Exception:
             test_lbl.set(f"{iv}%")
         if test_timer["id"] is not None:
             win.after_cancel(test_timer["id"])
-        test_timer["id"] = win.after(120, lambda val=iv: apply_brightness_now(val))
+        test_timer["id"] = win.after(100, lambda val=iv: apply_brightness_now(val))
 
-    ttk.Scale(test_frame, from_=0, to=100, variable=test_var, command=on_test_slide).pack(fill="x", pady=(2, 0))
+    ApplePillSlider(test_frame, value=_state["bri_all"], accent=APPLE_AMBER, bg=APPLE_BG, height=24, on_change=on_test_slide).pack(fill="x")
 
     def reset_calibration():
         v_ext_off.set("0")
@@ -1864,6 +2188,8 @@ def _show_settings_window_on_ui():
         v_ext_max.set("100")
         v_lap_min.set("0")
         v_lap_max.set("100")
+        v_sys_min.set("0")
+        v_sys_max.set("100")
         apply_brightness_now()
 
     bri_btns = tk.Frame(tab_bri, bg="#181c24")
@@ -1929,6 +2255,8 @@ def _show_settings_window_on_ui():
             "bri_ext_max": parsed_cal["ext_max"],
             "bri_laptop_min": parsed_cal["laptop_min"],
             "bri_laptop_max": parsed_cal["laptop_max"],
+            "bri_sys_min": parsed_cal["sys_min"],
+            "bri_sys_max": parsed_cal["sys_max"],
         }
         CONFIG_PATH.write_text(json.dumps(new_cfg, indent=2, ensure_ascii=False), encoding="utf-8")
         set_autostart_enabled(v_auto.get())
@@ -2004,9 +2332,21 @@ def publish_discovery(client: mqtt.Client) -> None:
         "payload_on": "ON", "payload_off": "OFF",
     })
     disc("switch", "lg32_sync", {
-        "name": "Synchro LG32", "icon": "mdi:television-ambient-light",
+        "name": "Synchro Ambient", "icon": "mdi:television-ambient-light",
         "state_topic": f"{PREFIX}/lg32_sync", "command_topic": f"{PREFIX}/cmd/lg32_sync",
         "payload_on": "ON", "payload_off": "OFF",
+    })
+    disc("number", "bri_sys_min", {
+        "name": "Auto: Min jasność", "icon": "mdi:brightness-4",
+        "entity_category": "config",
+        "state_topic": f"{PREFIX}/bri_sys_min", "command_topic": f"{PREFIX}/cmd/bri_sys_min",
+        "min": 0, "max": 100, "step": 1, "unit_of_measurement": "%", "mode": "box",
+    })
+    disc("number", "bri_sys_max", {
+        "name": "Auto: Max jasność", "icon": "mdi:brightness-7",
+        "entity_category": "config",
+        "state_topic": f"{PREFIX}/bri_sys_max", "command_topic": f"{PREFIX}/cmd/bri_sys_max",
+        "min": 0, "max": 100, "step": 1, "unit_of_measurement": "%", "mode": "box",
     })
 
     for bid, bname, bicon in [
@@ -2082,6 +2422,9 @@ def mqtt_worker(cfg: dict):
             publish_discovery(c)
             c.publish(f"{PREFIX}/auto_brightness", "ON" if _state["auto_brightness"] else "OFF", retain=True)
             c.publish(f"{PREFIX}/lg32_sync", "ON" if _state["lg32_sync"] else "OFF", retain=True)
+            cal_init = get_brightness_calibration()
+            c.publish(f"{PREFIX}/bri_sys_min", str(cal_init["sys_min"]), retain=True)
+            c.publish(f"{PREFIX}/bri_sys_max", str(cal_init["sys_max"]), retain=True)
             update_tray_icon()
         else:
             log.error("MQTT connect failed: %s", reason_code)
@@ -2104,6 +2447,20 @@ def mqtt_worker(cfg: dict):
                 set_auto_brightness(payload.upper() == "ON")
             elif cmd == "lg32_sync":
                 set_lg32_sync(payload.upper() == "ON")
+            elif cmd == "bri_sys_min":
+                try:
+                    save_brightness_calibration({"sys_min": int(round(float(payload)))})
+                    if _state["auto_brightness"]:
+                        set_brightness_target("all", _state["bri_all"], from_auto=True)
+                except Exception:
+                    pass
+            elif cmd == "bri_sys_max":
+                try:
+                    save_brightness_calibration({"sys_max": int(round(float(payload)))})
+                    if _state["auto_brightness"]:
+                        set_brightness_target("all", _state["bri_all"], from_auto=True)
+                except Exception:
+                    pass
             elif cmd == "brightness":
                 set_brightness_target("all", payload, from_auto=True)
             elif cmd == "brightness_laptop":
@@ -2180,7 +2537,9 @@ def mqtt_worker(cfg: dict):
             _state["ram"] = ram
             _state["gpu"] = gpu
 
-            if loop_count % 3 == 0:
+            global _last_bri_poll_ts
+            if (now - _last_bri_poll_ts) >= 15.0:
+                _last_bri_poll_ts = now
                 a, l, e, mcnt = read_brightness()
                 if a is not None: client.publish(f"{PREFIX}/brightness", str(a), retain=True)
                 if l is not None: client.publish(f"{PREFIX}/brightness_laptop", str(l), retain=True)
@@ -2312,7 +2671,7 @@ def main():
             checked=lambda item: _state["auto_brightness"],
         ),
         pystray.MenuItem(
-            "Synchro LG32 z VivoBook",
+            "Synchro Ambient (podświetlenie)",
             lambda i, it: threading.Thread(target=toggle_lg32_sync, daemon=True).start(),
             checked=lambda item: _state["lg32_sync"],
         ),
