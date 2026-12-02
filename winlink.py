@@ -88,6 +88,7 @@ def load_config() -> dict:
         "bri_laptop_max": 100,
         "bri_sys_min": 0,
         "bri_sys_max": 100,
+        "sync_laptop_keys": True,
     }
     try:
         if CONFIG_PATH.exists():
@@ -112,7 +113,7 @@ DEVICE_INFO = {
     "name": DEV_NAME,
     "manufacturer": "WinLink",
     "model": f"Windows MQTT + Tray Agent ({HOSTNAME})",
-    "sw_version": "2.6.0",
+    "sw_version": "2.7.0",
 }
 
 STARTUP_LNK = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "WinLink.lnk"
@@ -830,6 +831,94 @@ def _find_monitor_indices():
 
 _vcp_backoff_until: dict[str, float] = {}
 _last_bri_poll_ts = 0.0
+_last_winlink_bri_set_ts = 0.0
+
+
+def set_sync_laptop_keys(enabled: bool) -> None:
+    _cfg["sync_laptop_keys"] = bool(enabled)
+    try:
+        disk_cfg = load_config()
+        disk_cfg["sync_laptop_keys"] = bool(enabled)
+        CONFIG_PATH.write_text(json.dumps(disk_cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception as ex:
+        log.error("Save sync_laptop_keys error: %s", ex)
+    log.info("Sync laptop Fn brightness keys %s", "ON" if enabled else "OFF")
+
+
+def toggle_sync_laptop_keys() -> None:
+    set_sync_laptop_keys(not bool(_cfg.get("sync_laptop_keys", True)))
+
+
+def _laptop_key_sync_worker() -> None:
+    """Fast WMI-only watcher (<3ms): when laptop Fn brightness keys change internal screen,
+    proportionally adjust external monitor(s) while preserving any per-monitor slider offset."""
+    last_wmi = None
+    while not _stop_event.is_set():
+        _stop_event.wait(0.4)
+        if _stop_event.is_set():
+            break
+        if not bool(_cfg.get("sync_laptop_keys", True)):
+            last_wmi = None
+            continue
+        if not (_state["has_laptop"] and _state["has_ext"]):
+            last_wmi = None
+            continue
+        # Ignore our own brightness writes for 1.5s
+        if (time.monotonic() - _last_winlink_bri_set_ts) < 1.5:
+            last_wmi = _state["bri_laptop"]
+            continue
+        try:
+            v = sbc.get_brightness(display=0, method="wmi")
+            cur_wmi = int(v[0] if isinstance(v, list) else v)
+        except Exception:
+            continue
+        if last_wmi is None:
+            last_wmi = cur_wmi
+            continue
+        if cur_wmi != last_wmi:
+            # Coalesce rapid Fn key holds (120ms)
+            time.sleep(0.12)
+            try:
+                v2 = sbc.get_brightness(display=0, method="wmi")
+                cur_wmi = int(v2[0] if isinstance(v2, list) else v2)
+            except Exception:
+                pass
+            if (time.monotonic() - _last_winlink_bri_set_ts) < 1.5:
+                last_wmi = cur_wmi
+                continue
+            delta = cur_wmi - last_wmi
+            last_wmi = cur_wmi
+            if delta == 0:
+                continue
+            if _state["auto_brightness"]:
+                _state["auto_brightness"] = False
+                _state["auto_paused"] = True
+                if _mqtt_client and _state["mqtt_connected"]:
+                    _mqtt_client.publish(f"{PREFIX}/auto_brightness", "OFF", retain=True)
+                log.info("Laptop Fn brightness key (%+d%% -> %d%%) paused auto-brightness", delta, cur_wmi)
+            cal = get_brightness_calibration()
+            new_ext = max(cal["ext_min"], min(cal["ext_max"], int(round(_state["bri_ext"] + delta * cal["ext_multiplier"]))))
+            with _brightness_lock:
+                globals()["_last_winlink_bri_set_ts"] = time.monotonic()
+                _, ext_mons, ext_name, infos = _find_monitor_indices()
+                _state["has_ext"] = len(ext_mons) > 0
+                _state["ext_name"] = ext_name
+                _state["monitors"] = len(infos)
+                _state["bri_laptop"] = cur_wmi
+                _state["bri_all"] = cur_wmi
+                ext_ok = False
+                for m in ext_mons:
+                    if _set_mon_bri(m, new_ext):
+                        ext_ok = True
+                if ext_ok:
+                    _state["bri_ext"] = new_ext
+            update_tray_icon()
+            if _mqtt_client and _state["mqtt_connected"]:
+                _mqtt_client.publish(f"{PREFIX}/brightness", str(_state["bri_all"]), retain=True)
+                _mqtt_client.publish(f"{PREFIX}/brightness_laptop", str(_state["bri_laptop"]), retain=True)
+                if _state["has_ext"]:
+                    _mqtt_client.publish(f"{PREFIX}/brightness_lg", str(_state["bri_ext"]), retain=True)
+            log.info("Synced external monitor with laptop Fn keys: laptop=%d%% (delta %+d%%) -> ext=%d%%", cur_wmi, delta, new_ext)
 
 
 def _mon_key(mon: dict) -> str:
@@ -1093,6 +1182,7 @@ def set_brightness_target(target: str, pct: int, from_auto: bool = False) -> Non
             _mqtt_client.publish(f"{PREFIX}/auto_brightness", "OFF", retain=True)
         log.info("Manual brightness change (%s%%) paused auto-brightness", pct)
     with _brightness_lock:
+        globals()["_last_winlink_bri_set_ts"] = time.monotonic()
         laptop_mon, ext_mons, ext_name, infos = _find_monitor_indices()
         _state["has_laptop"] = laptop_mon is not None
         _state["has_ext"] = len(ext_mons) > 0
@@ -2049,6 +2139,12 @@ def _show_settings_window_on_ui():
     tk.Label(sys_box, text="Max Auto (%):", fg=APPLE_TEXT, bg=APPLE_CARD, font=("Segoe UI", 9)).grid(row=1, column=2, sticky="w", padx=(4, 4), pady=(2, 8))
     make_spin(sys_box, v_sys_max, 0, 100, 1).grid(row=1, column=3, sticky="w", padx=(0, 10), pady=(2, 8))
 
+    v_fn_sync = tk.BooleanVar(master=win, value=bool(cfg.get("sync_laptop_keys", True)))
+    ttk.Checkbutton(
+        tab_bri, text="Synchronizuj 2. ekran z przyciskami jasności laptopa (Fn)",
+        variable=v_fn_sync, style="WL.TCheckbutton",
+    ).pack(anchor="w", padx=10, pady=(0, 4))
+
     # External monitor box
     ext_box = tk.Frame(tab_bri, bg="#212733", highlightthickness=1, highlightbackground="#2f3848")
     ext_box.pack(fill="x", padx=10, pady=(2, 6))
@@ -2151,6 +2247,7 @@ def _show_settings_window_on_ui():
             status_lbl.config(text=str(ex), fg="#ef5350")
             return
         clean = save_brightness_calibration(parsed)
+        set_sync_laptop_keys(bool(v_fn_sync.get()))
         v_ext_off.set(str(clean["ext_offset"]))
         v_ext_mul.set(f"{clean['ext_multiplier']:.2f}")
         v_ext_min.set(str(clean["ext_min"]))
@@ -2257,6 +2354,7 @@ def _show_settings_window_on_ui():
             "bri_laptop_max": parsed_cal["laptop_max"],
             "bri_sys_min": parsed_cal["sys_min"],
             "bri_sys_max": parsed_cal["sys_max"],
+            "sync_laptop_keys": bool(v_fn_sync.get()),
         }
         CONFIG_PATH.write_text(json.dumps(new_cfg, indent=2, ensure_ascii=False), encoding="utf-8")
         set_autostart_enabled(v_auto.get())
@@ -2647,6 +2745,7 @@ def main():
     if _state["auto_brightness"]:
         threading.Thread(target=set_brightness_target, args=("all", compute_circadian_brightness(), True), daemon=True).start()
     _start_ui_thread()
+    threading.Thread(target=_laptop_key_sync_worker, daemon=True, name="WinLinkFnSync").start()
     threading.Thread(target=mqtt_worker, args=(cfg,), daemon=True).start()
 
     def on_quit(icon, item):
@@ -2674,6 +2773,11 @@ def main():
             "Synchro Ambient (podświetlenie)",
             lambda i, it: threading.Thread(target=toggle_lg32_sync, daemon=True).start(),
             checked=lambda item: _state["lg32_sync"],
+        ),
+        pystray.MenuItem(
+            "Synchro klawiszy jasności laptopa (Fn)",
+            lambda i, it: threading.Thread(target=toggle_sync_laptop_keys, daemon=True).start(),
+            checked=lambda item: bool(_cfg.get("sync_laptop_keys", True)),
         ),
         pystray.MenuItem("⚙ Ustawienia (MQTT / Monitory)...", lambda i, it: open_settings_window()),
         pystray.Menu.SEPARATOR,
